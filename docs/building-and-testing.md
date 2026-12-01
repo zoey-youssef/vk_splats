@@ -197,7 +197,7 @@ working branch, each commit beyond `main` (the newest 50); on `main`, the pushed
   4 to 6.5 of them). The native suite's take 8.5 to 14 min, the slowest shard, against the
   20-min step timeout, which is what the timeouts are sized from: split it when it nears that.
   A job's per-program times come from its log
-  (`gh api --allow-escape-sequences repos/zach-youssef/vk_splats/actions/jobs/<id>/logs`): diff the
+  (`gh api --allow-escape-sequences repos/zoey-youssef/vk_splats/actions/jobs/<id>/logs`): diff the
   timestamps of successive `programs/<p>/test-web.sh` lines. A stack of N commits is 4N
   jobs, against GitHub's 20 concurrent. A program's tests must not share files
   with another program's or with the other suites' (each writes only to its output directory,
@@ -518,7 +518,7 @@ trained PLYs bit for bit only between runs that don't grow (start them with enou
 
 ## Bumping the wrapper
 
-`external/zgal` is pinned to a commit of github.com/zach-youssef/zgal. Bump it to
+`external/zgal` is pinned to a commit of github.com/zoey-youssef/zgal. Bump it to
 a pushed commit (`git -C external/zgal checkout <sha>`, then commit the submodule), and
 read that repository's `docs/consumers.md` and `docs/MIGRATING.md` for what changed. After a
 rebase moves the gitlink, run `git submodule update external/zgal` in the worktree, or the
