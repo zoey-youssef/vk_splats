@@ -812,8 +812,11 @@ the `.cpp` natively, Node's `fs` on the web). `tools/scene_args.py --train <scen
 scene's options, and refuses a scene older than format version 2 or whose camera buffer's split
 disagrees with its manifest (splat_train reads the split from the buffer, so a version-1 scene
 would train on every camera and silently report no held-out views); `--frames` must cover the
-iterations, the held-out views and a few frames of loading and readback latency, or the program
-fails.
+iterations, the held-out views (a frame each) and about 20 frames of loading and readback latency,
+of which 16 are always kept for the last readbacks (`readingFrames`).
+A run whose `--frames` don't cover them says so when it starts, trains the iterations they leave
+(`trainedIterations`), scores the held-out views and writes the PLY, which is the one a run of that
+many `--iterations` writes; then it exits with status 1, since it isn't the run asked for.
 
 ```
 build/splat_train/splat_train $(tools/scene_args.py --train <scene dir>) --max-splats 100000 \
@@ -915,6 +918,8 @@ splat_train reported, which checks the readback, the PSNR, the count and the exp
   12288` and SH degree 0. Densification must grow the count (`check.py --grow`: to 11470 of the 12288
   on lavapipe) and the held-out PSNR reach 28 dB (37.0 on MoltenVK). One run's PSNR swings by
   up to 0.7 dB with the least change to its inputs, so it isn't held to native's.
+- **cut**: a run of 1000 iterations with `--frames 97` must fail but still score and write its
+  PLY, the same bytes as a run of the iterations it reached.
 - **last**: from perturb's start, 300 iterations densifying from 100 with `--reset-interval 300`:
   iteration 200 densifies, and 300, the last, would densify and reset if it weren't (the reference
   scores and saves an iteration before its densification and reset). It requires exactly one

@@ -37,6 +37,9 @@
 #     need up to about 12000: a dozen chunks, of 41 the graph holds at --max-entries 40000); the
 #     PLYs must be the same, byte for byte. The capacity starts above what any frame needs: when a
 #     growth lands depends on the counts' readback, so runs that grow aren't the same bit for bit;
+#   - cut: a run whose --frames end it before its --iterations must say at which iteration, score
+#     the held-out views, write its PLY and fail; and the PLY must be, byte for byte, a run of that
+#     many iterations' (the schedules don't depend on where the run was cut);
 #   - max-entries: a run whose frames need more than --max-entries 1000 must fail, saying so.
 # perturb and sparse train on (1 - 0.2) L1 + 0.2 D-SSIM (--lambda-dssim's default); on L1 alone they scored 35.9
 # and 32.9 dB, the loss falling 16.3 and 8.8 times.
@@ -135,6 +138,30 @@ done
 log=
 cmp -s "$dir/one.ply" "$dir/many.ply" || fail "training in chunks of 997 entries differs from one chunk"
 echo "splat_train: chunks of 997 entries train the same splats as one chunk"
+
+# A run --frames cuts short fails, but writes the PLY a run of the iterations it reached writes. The
+# capacity starts above what any frame needs, as in chunks.
+dir="$out/cut"
+mkdir -p "$dir"
+cut_run() {  # cut_run <name> <splat_train arguments>: trains into $dir/<name>.ply, its log $dir/<name>.log
+    name=$1
+    shift
+    # shellcheck disable=SC2046 # the arguments are words without spaces
+    SPLAT_TRAIN_PLY="$dir/$name.ply" program --validation $("$python" tools/scene_args.py --train "$out/chunks/start") \
+        --initial-entries 20000 --max-splats 4096 --max-screen-size 20 --sh-interval 25 --densify-from 25 \
+        --densify-interval 25 "$@" > "$dir/$name.log" 2>&1
+}
+log="$dir/short.log"
+if cut_run short --iterations 1000 --frames 97; then fail "a run cut short by --frames exited with 0"; fi
+reached=$(sed -n 's/.*--frames 97 ended training at iteration \([0-9]*\) of 1000.*/\1/p' "$log")
+[ -n "$reached" ] || fail "a run cut short by --frames didn't say where"
+[ "$reached" -gt 55 ] || fail "--frames 97 ended training at iteration $reached"
+grep -q 'held-out PSNR' "$log" || fail "a run cut short by --frames didn't score the held-out views"
+log="$dir/whole.log"
+cut_run whole --iterations "$reached" --frames 160 || fail "the run of $reached iterations exited with $?"
+log=
+cmp -s "$dir/short.ply" "$dir/whole.ply" || fail "the run cut at iteration $reached wrote another PLY than a run of $reached"
+echo "splat_train: a run --frames cut at iteration $reached wrote the PLY of a run of $reached iterations"
 
 # A frame needing more than --max-entries fails the run, naming the cap
 dir="$out/max-entries"

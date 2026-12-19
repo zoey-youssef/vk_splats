@@ -91,6 +91,20 @@
   (let* ([s (min (/ (float t) (float (max steps (uint 1)))) 1.0)])
     (exp (+ (* (log init) (- 1.0 s)) (* (log final) s)))))
 
+;; The frames kept for the final readbacks: far more than their latency (frames in flight + 1).
+;; They are always kept, so a run whose --frames left fewer trains that many iterations less
+(define readingFrames (uint 16))
+
+;; The iterations a run trains: --iterations, or what limit (--frames, 0 for none) leaves after
+;; frame number `now` (the frame that leaves loading) for the iterations, the test views (one frame
+;; each), the readbacks and the last frame, on which the program gives up; 0 when it leaves none
+(define (trainedIterations [iterations : uint] [limit : uint] [now : uint] [views : uint]) : uint
+  (let* ([taken (+ now views readingFrames (uint 2))])
+    (cond
+      [(= limit (uint 0)) iterations]
+      [(> limit taken) (min iterations (- limit taken))]
+      [else (uint 0)])))
+
 ;; A history slot's loss for a sum, and whether it holds one (Adam skipped a slot holding -1)
 (define (heldLoss [x : float]) : float (max x 0.0))
 (define (held [x : float]) : float (if (>= x 0.0) 1.0 0.0))
@@ -154,6 +168,7 @@
   (extern (fail) : void)
   (state
    (phase uint phaseLoading)
+   (last uint 0)                              ; the iterations this run trains (trainedIterations)
    (cameras (data Camera) (empty-data Camera))
    (train (data uint) (empty-data uint))      ; the training views
    (test (data uint) (empty-data uint))       ; the held-out views
@@ -225,6 +240,7 @@
                   [test (collect ([i imaged]) i #:when (not= (.heldOut (at cams i)) (uint 0)))]
                   [batched (fold ([ok #t]) ([j (range (uint 0) (count imaged))])
                              (and ok (= (.imageBatch (at cams (at imaged j))) (uint 0))))]
+                  [last (trainedIterations iterations frameLimit frameNumber (count test))]
                   [sized (fold ([ok #t]) ([j (range (uint 0) (count imaged))])
                            (let* ([c (at cams (at imaged j))])
                              (and ok (<= c.size.x maxWidth) (<= c.size.y maxHeight)
@@ -252,19 +268,25 @@
                [(= (count train) 0)
                 (begin (print! "splat_train: FAILED, the scene has no training view (a camera with an image, not held out)")
                        (fail) state)]
+               [(= last (uint 0))
+                (begin (print! "splat_train: FAILED, --frames " frameLimit " leaves no frame to train in: it must cover the "
+                               "iterations, the " (count test) " test views and about 20 more")
+                       (fail) state)]
                [else
                 (begin
+                  (when (< last iterations)
+                    (print! "splat_train: --frames " frameLimit " ends training at iteration " last " of " iterations))
                   (print! "splat_train: " splatCount " splats, " (count train) " training views, " (count test)
                           " held out; " iterations " iterations")
-                  (with state #:phase phaseTraining #:train train #:test test #:stack train #:camera (at train 0)))])))]
+                  (with state #:phase phaseTraining #:last last #:train train #:test test #:stack train #:camera (at train 0)))])))]
       ;; 1: the next iteration, or the first test view (or reading, without one)
-      [(and (= state.phase phaseTraining) (< state.iteration iterations))
+      [(and (= state.phase phaseTraining) (< state.iteration state.last))
        (let* ([t (+ state.iteration (uint 1))]
               [pool (if (= (count state.stack) (uint 0)) state.train state.stack)]
               [pick (remainder (pcgHash (+ (pcgHash seed) t)) (count pool))])
          (with state #:iteration t #:camera (at pool pick)
                #:densifications (+ state.densifications
-                                   (if (densifying t iterations densifyFrom densifyUntil densifyInterval) (uint 1) (uint 0)))
+                                   (if (densifying t state.last densifyFrom densifyUntil densifyInterval) (uint 1) (uint 0)))
                #:stack (collect ([j (range (uint 0) (count pool))]) (at pool j) #:when (not= j pick))))]
       [(and (or (= state.phase phaseTraining) (= state.phase phaseEvaluating))
             (< (if (= state.phase phaseTraining) (uint 0) (+ state.view (uint 1))) (count state.test)))
@@ -280,12 +302,12 @@
               ;; The buffer holds --max-splats; the splats in use are its first ones
               [inUse (at state.counts splatActive)]
               [trained (collect ([i (range (uint 0) inUse)]) (at state.trained i))]
-              [epoch (min (count state.train) iterations)]
+              [epoch (min (count state.train) state.last)]
               [first (meanOf (fold ([a 0.0]) ([i (range (uint 0) epoch)]) (+ a (heldLoss (at h i))))
                              (fold ([a 0.0]) ([i (range (uint 0) epoch)]) (+ a (held (at h i)))))]
-              [last (meanOf (fold ([a 0.0]) ([i (range (- iterations epoch) iterations)]) (+ a (heldLoss (at h i))))
-                            (fold ([a 0.0]) ([i (range (- iterations epoch) iterations)]) (+ a (held (at h i)))))]
-              [skipped (fold ([k (uint 0)]) ([i (range (uint 0) iterations)])
+              [last (meanOf (fold ([a 0.0]) ([i (range (- state.last epoch) state.last)]) (+ a (heldLoss (at h i))))
+                            (fold ([a 0.0]) ([i (range (- state.last epoch) state.last)]) (+ a (held (at h i)))))]
+              [skipped (fold ([k (uint 0)]) ([i (range (uint 0) state.last)])
                          (if (< (at h i) 0.0) (+ k (uint 1)) k))]
               [overflowedViews (fold ([k (uint 0)]) ([v (range (uint 0) (count state.test))])
                                  (if (< (at h (+ iterations v)) 0.0) (+ k (uint 1)) k))]
@@ -319,6 +341,11 @@
                            "--initial-entries " (grownCapacityUpTo state.capacity state.mostEntries maxEntries)
                            " (the most a frame was seen to need: " state.mostEntries ")")
                    (fail))]
+           ;; The PLY is written, but the run isn't the one asked for
+           [(< state.last iterations)
+            (begin (print! "splat_train: FAILED, --frames " frameLimit " ended training at iteration " state.last " of "
+                           iterations " (the PLY holds its splats)")
+                   (fail))]
            [else (quit!)])
          state)]
       [else state]))
@@ -329,7 +356,7 @@
        (height (if (= state.phase phaseLoading) (min (uint 16) maxHeight) (.y (.size (at state.cameras state.camera)))))
        (targetOffset (if (= state.phase phaseLoading) (uint 0) (.pixelOffset (at state.cameras state.camera))))
        (targetPixels targetPixels)
-       (shDegree (min shDegree (/ (if (= state.phase phaseTraining) state.iteration iterations) (max shInterval (uint 1)))))
+       (shDegree (min shDegree (/ (if (= state.phase phaseTraining) state.iteration state.last) (max shInterval (uint 1)))))
        (near near) (maxGroups groupLimit) (inspect #f) (finiteDifferences #f)
        (maxEntries maxEntries) (chunkEntries chunkEntries)
        (capacity state.capacity) (background (vec3 background))
@@ -357,21 +384,21 @@
                   (gather (iterating state.phase state.iteration))
                   (backwardPreprocess (iterating state.phase state.iteration))
                   (adam (and (iterating state.phase state.iteration)
-                             (not (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval))))
+                             (not (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval))))
                   (record (or (iterating state.phase state.iteration) (= state.phase phaseEvaluating)))
-                  (densifyPrepare (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyMark (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyScan (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyCopySplats (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyScatter (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyCopyFirstMoments (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyScatterFirst (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyCopySecondMoments (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyScatterSecond (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyFinish (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
-                  (densifyClear (and (iterating state.phase state.iteration) (densifying state.iteration iterations densifyFrom densifyUntil densifyInterval)))
+                  (densifyPrepare (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyMark (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyScan (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyCopySplats (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyScatter (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyCopyFirstMoments (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyScatterFirst (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyCopySecondMoments (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyScatterSecond (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyFinish (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyClear (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
                   (resetOpacity (and (iterating state.phase state.iteration)
-                                     (resetting state.iteration iterations densifyFrom densifyUntil resetInterval
+                                     (resetting state.iteration state.last densifyFrom densifyUntil resetInterval
                                                 (>= background 1.0))))
                   (readHistory (= state.phase phaseReading))
                   (readTrained (= state.phase phaseReading)))))
