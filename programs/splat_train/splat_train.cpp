@@ -1,7 +1,8 @@
-// splat_train's MainInputs: the PLY export and the failure exit. An extern can't take a
+// splat_train's MainInputs: the PLY export, the device's storage limit and the failure exit. An extern can't take a
 // path option, so the PLY's path comes from $SPLAT_TRAIN_PLY (splat_train.ply by default).
 #include "splat_train.zgal.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <fstream>
@@ -50,7 +51,13 @@ std::array<float, kProperties> properties(const splat_train::Splat& s) {
 
 }  // namespace
 
-Result<splat_train::MainInputs> splat_train::mainInputs(VulkanContext&) {
+Result<splat_train::MainInputs> splat_train::mainInputs(VulkanContext& context) {
+    // What a storage buffer may hold: its binding's range, and the buffer itself
+    VkPhysicalDeviceMaintenance4Properties maintenance4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &maintenance4};
+    vkGetPhysicalDeviceProperties2(context.physicalDevice(), &properties2);
+    const uint32_t storageLimit = static_cast<uint32_t>(std::min<VkDeviceSize>(
+        properties2.properties.limits.maxStorageBufferRange, maintenance4.maxBufferSize));
     return MainInputs{
         .exportPly =
             [](const zgal::Data<Splat>& splats) {
@@ -68,6 +75,7 @@ Result<splat_train::MainInputs> splat_train::mainInputs(VulkanContext&) {
                 }
                 std::cout << "splat_train: wrote " << splats.size() << " splats to " << path << std::endl;
             },
+        .storageLimit = [storageLimit] { return storageLimit; },
         .fail = [] {
             std::cout.flush();
             std::exit(1);

@@ -40,6 +40,10 @@
 #   - cut: a run whose --frames end it before its --iterations must say at which iteration, score
 #     the held-out views, write its PLY and fail; and the PLY must be, byte for byte, a run of that
 #     many iterations' (the schedules don't depend on where the run was cut);
+#   - cap: the splats' capacity doesn't change what they train to: cut's whole run again (it
+#     densifies once) with --max-splats 600000, more than a 128 MiB binding holds, must write the
+#     same PLY as with 4096; where the device binds no more (lavapipe, WebGPU's defaults), it must
+#     refuse, naming the limit;
 #   - max-entries: a run whose frames need more than --max-entries 1000 must fail, saying so.
 # perturb and sparse train on (1 - 0.2) L1 + 0.2 D-SSIM (--lambda-dssim's default); on L1 alone they scored 35.9
 # and 32.9 dB, the loss falling 16.3 and 8.8 times.
@@ -162,6 +166,22 @@ cut_run whole --iterations "$reached" --frames 160 || fail "the run of $reached 
 log=
 cmp -s "$dir/short.ply" "$dir/whole.ply" || fail "the run cut at iteration $reached wrote another PLY than a run of $reached"
 echo "splat_train: a run --frames cut at iteration $reached wrote the PLY of a run of $reached iterations"
+
+# Past 559240 splats the buffers need more than a 128 MiB binding: the same training as the run
+# just made with 4096, or a refusal
+log="$dir/cap.log"
+status=0
+cut_run cap --iterations "$reached" --frames 160 --max-splats 600000 || status=$?
+if grep -q -- "--max-splats 600000 is more than this device can bind" "$log"; then
+    [ "$status" -ne 0 ] || fail "a refused --max-splats exited with 0"
+    echo "splat_train: --max-splats 600000 is refused on this device"
+else
+    [ "$status" -eq 0 ] || fail "the run with --max-splats 600000 exited with $status"
+    grep -q ', 1 densifications, 0 additions dropped' "$log" || fail "the run with --max-splats 600000 didn't densify within it"
+    cmp -s "$dir/whole.ply" "$dir/cap.ply" || fail "--max-splats 600000 trains other splats than 4096"
+    echo "splat_train: --max-splats 600000 trains the same splats as 4096"
+fi
+log=
 
 # A frame needing more than --max-entries fails the run, naming the cap
 dir="$out/max-entries"

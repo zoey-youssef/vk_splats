@@ -61,6 +61,9 @@
 (define phaseEvaluating (uint 2))
 (define phaseReading (uint 3))
 
+;; A Splat's bytes
+(define splatBytes (uint 240))
+
 ;; Whether this frame runs a training iteration (the frame that leaves loading runs none: it has no
 ;; step yet)
 (define (iterating [phase : uint] [t : uint]) : bool
@@ -164,6 +167,8 @@
   (parameter maxScreenSizeGiven bool)
   ;; Writes the splats as an INRIA PLY (to $SPLAT_TRAIN_PLY, or splat_train.ply)
   (extern (exportPly [splats : (data Splat)]) : void)
+  ;; The most bytes one storage buffer may bind on this device (4294967295 at most)
+  (extern (storageLimit) : uint)
   ;; Exits the program with status 1
   (extern (fail) : void)
   (state
@@ -221,6 +226,14 @@
          (print! "splat_train: FAILED, --max-entries " maxEntries " needs "
                  (trainChunkPasses maxEntries chunkEntries) " backward passes of --chunk-entries "
                  chunkEntries ", more than " trainChunkPassesMax)
+         (fail)
+         state)]
+      ;; The splat buffers are the largest per-splat ones; checked before the first frame's graph
+      ;; makes them
+      [(> maxSplats (/ (storageLimit) splatBytes))
+       (begin
+         (print! "splat_train: FAILED, --max-splats " maxSplats " is more than this device can bind: " (/ (storageLimit) splatBytes)
+                 " splats of " splatBytes " bytes (" (storageLimit) " bytes a storage buffer)")
          (fail)
          state)]
       [(and (> frameLimit 0) (>= (+ frameNumber 1) frameLimit))
@@ -413,9 +426,10 @@
   (option splatCount "--splat-count" "the splats in it (the manifest's splatCount)" #:default 1
           #:range (1 16777216))
   ;; Required (0 fails loading): the cap is a trade-off between memory and how far densification
-  ;; may grow the scene. At most 559240 (the 128 MiB binding budget / 240 B a splat)
-  (option maxSplats "--max-splats" "the most splats training may hold (densification's cap; required, at least --splat-count, at most 559240)"
-          #:default 0 #:range (0 559240))
+  ;; may grow the scene. A Splat is 240 B, so past 559240 the splat buffers need more than the
+  ;; 128 MiB binding every device has; loading checks the device's limit (storageLimit)
+  (option maxSplats "--max-splats" "the most splats training may hold (densification's cap; required, at least --splat-count; past 559240 the device must bind more than 128 MiB)"
+          #:default 0 #:range (0 16777216))
   (option cameraCount "--camera-count" "the cameras in it (the manifest's cameraCount)" #:default 1
           #:range (1 65536))
   ;; At most 2896 a side, as splat_render's (the 128 MiB binding budget)

@@ -133,7 +133,8 @@ Training adds Adam, and densification and pruning on a fixed capacity, compacted
   default limit). Struct layouts are listed [below](#structs); the input files' `Splat` and
   `Camera` are in [data-format.md](data-format.md). No single buffer binds more
   than 128 MiB, lavapipe's `maxStorageBufferRange` and WebGPU's default
-  `maxStorageBufferBindingSize` (cs5330's 46 images at 748² are about 103 MB); split a larger
+  `maxStorageBufferBindingSize` (cs5330's 46 images at 748² are about 103 MB), unless the user
+  asks for more on a device that allows it (splat_train's `--max-splats`); split a larger
   buffer, e.g. the images per batch. The rasterizer's `colours` (16 bytes a pixel) limits an
   image to 2²³ pixels; ZGAL can't check the product of two options, so the programs cap each side
   at 2896 (`--width`, `--height`), which also rejects some sizes within the budget, such as
@@ -829,8 +830,13 @@ before reading them ([departure 12](paper-conformance.md#departures)). A run wit
 while loading.
 
 `--max-splats` is required (it has no default, since it trades memory for how far the scene may
-grow): the capacity of every per-splat buffer, at least `--splat-count` and at most 559240 (the
-128 MiB binding budget over a 240-byte `Splat`). The scene's splats are copied into the first
+grow): the capacity of every per-splat buffer, at least `--splat-count`. Up to 559240 the largest of
+them (240 bytes a `Splat`) fit the 128 MiB binding every device has; past it the app asks the device
+for its limit (the `storageLimit` extern: `maxStorageBufferRange` and `maxBufferSize`, or WebGPU's
+device limits) and refuses a larger cap before the graph makes a buffer. The M4 binds 4 GiB;
+lavapipe, and WebGPU as the wrapper requests its device, 128 MiB. Each splat of capacity costs about 2 KB with two frames in flight
+(the splats, Adam's moments, the gradients and the readback copies): 1,000,000 instead of 559,240
+raised a run's footprint on the M4 from 5.56 to 6.44 GB. The scene's splats are copied into the first
 `--splat-count` of the splat buffer, and only the splats in use are trained and written.
 
 Its phases, in one graph:
@@ -920,6 +926,8 @@ splat_train reported, which checks the readback, the PSNR, the count and the exp
   up to 0.7 dB with the least change to its inputs, so it isn't held to native's.
 - **cut**: a run of 1000 iterations with `--frames 97` must fail but still score and write its
   PLY, the same bytes as a run of the iterations it reached.
+- **cap**: cut's whole run with `--max-splats 600000` must write the same PLY as with 4096, or, where
+  the device binds only 128 MiB, be refused.
 - **last**: from perturb's start, 300 iterations densifying from 100 with `--reset-interval 300`:
   iteration 200 densifies, and 300, the last, would densify and reset if it weren't (the reference
   scores and saves an iteration before its densification and reset). It requires exactly one

@@ -1,5 +1,5 @@
 // splat_train on the web (Node): the PLY export, as splat_train.cpp's (the same bytes), to
-// $SPLAT_TRAIN_PLY (splat_train.ply by default), and the failure exit.
+// $SPLAT_TRAIN_PLY (splat_train.ply by default), the device's storage limit and the failure exit.
 import * as zgal from './zgal/index.ts';
 import { type MainInputs, type Splat } from './splat_train.zgal.ts';
 
@@ -22,7 +22,7 @@ function header(count: number): string {
 
 const properties = 62;
 
-export function mainInputs(_context: zgal.Context): MainInputs {
+export function mainInputs(context: zgal.Context): MainInputs {
   return {
     exportPly(splats: readonly Splat[]) {
       const path = globalThis.process?.env?.SPLAT_TRAIN_PLY || 'splat_train.ply';
@@ -42,6 +42,11 @@ export function mainInputs(_context: zgal.Context): MainInputs {
       bytes.set(new Uint8Array(body.buffer), head.length);  // little-endian on every Node platform
       nodeFs().writeFileSync(path, bytes);
       console.log(`splat_train: wrote ${splats.length} splats to ${path}`);
+    },
+    // What a storage buffer may hold: its binding's range, and the buffer itself
+    storageLimit() {
+      const { maxStorageBufferBindingSize, maxBufferSize } = context.device.limits;
+      return Math.min(maxStorageBufferBindingSize, maxBufferSize, 0xffffffff);
     },
     fail() {
       globalThis.process?.exit(1);
