@@ -425,6 +425,7 @@
        (maxEntries capacity) (chunkEntries chunkEntries)
        (capacity capacity) (background (vec3 backgroundR backgroundG backgroundB))
        (targetPixels targetPixels) (targetOffset targetOffset)
+       (exposure #f) (exposureCameras 0) (exposureLr 0.0)
        (probe (if (= state.phase 1) (+ (* state.index (uint 2)) state.side (uint 1)) (uint 0)))
        (perturbSplat (if (= state.phase 1) (.splat (at state.probes state.index)) (uint 0)))
        (perturbField (if (= state.phase 1) (.field (at state.probes state.index)) perturbNone))

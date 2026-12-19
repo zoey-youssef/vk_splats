@@ -26,6 +26,7 @@
 (import "render_graph.zgal")
 (import "splat_backward.zgal")  ; ProjectedGradient, preprocessBackward
 (import "ssim.zgal")            ; the D-SSIM term's kernels, unpackRgb
+(import "exposure.zgal")        ; the per-image exposure's kernels
 (import random)                 ; pcgHash: the split's samples
 
 ;; ---------------------------------------------------------------------------------------------
@@ -976,6 +977,13 @@
   ;; lib/ssim.zgal's kernels, with 7 vec4s of scratch a pixel), and lambda, in [0, 1]
   (parameter dssim bool)
   (input dssimWeight (per-frame float))
+  ;; Whether each camera has an exposure, learned with the splats (lib/exposure.zgal; with train):
+  ;; the loss compares the render through the frame's camera's, for exposureCameras cameras. The
+  ;; app enables its nodes (applyExposure, exposureGradients, stepExposure) in the training
+  ;; frames: the others' renders are the splats' own colours. exposureLr is Adam's learning rate
+  (parameter exposure bool)
+  (parameter exposureCameras uint)
+  (input exposureLr (per-frame float))
   ;; Whether the graph perturbs a projection (Perturb) and sums the loss's change (LossDelta) for
   ;; finite differences: probe 0 is unperturbed, any other perturbs field perturbField
   ;; (perturbOpacity and so on, or perturbParameter plus a parameter's offset) of splat
@@ -1082,6 +1090,9 @@
   (buffer adamM Splat maxSplats #:frames shared #:when train)
   (buffer adamV Splat maxSplats #:frames shared #:when train)
   (buffer history float (max historySize 1) #:frames shared #:when train)
+  ;; The cameras' exposures (zeros are the identity), and their gradients' partial sums
+  (buffer exposures ExposureState (max exposureCameras 1) #:frames shared #:when (and train exposure))
+  (buffer exposureParts vec4 512 #:frames per-frame #:when (and train exposure))  ; two a workgroup of exposureGroups
   ;; The densification's, within its frame: each splat's action, and its slots (2 maxSplats + 2).
   ;; Its copy of the splats and of each moment before it is parameterGradients (dead after Adam,
   ;; which doesn't run in a densification's frame), so it needs no 240 B a splat more
@@ -1173,6 +1184,14 @@
             #:push ((bias1 bias1) (bias2 bias2) (positionLr positionLr) (dcLr dcLr)
                     (restLr restLr) (opacityLr opacityLr) (scalingLr scalingLr) (rotationLr rotationLr))
             #:when train)
+  (material applyingExposure ApplyExposure exposures colours
+            #:push ((camera cameraIndex) (pixels (* width height)))
+            #:invocations ((min (* width height) (* (max maxGroups 1) 256))) #:when (and train exposure))
+  (material differentiatingExposure ExposureGradients exposures colours pixelGrads exposureParts
+            #:push ((camera cameraIndex) (pixels (* width height)))
+            #:invocations (65536) #:when (and train exposure))  ; exposureGroups workgroups of 256
+  (material steppingExposure StepExposure exposures exposureParts counts
+            #:push ((camera cameraIndex) (lr exposureLr)) #:invocations (1) #:when (and train exposure))
   (material recording Record losses counts history
             #:push ((slot historySlot) (historySize historySize))
             #:invocations (1) #:when train)
@@ -1194,11 +1213,15 @@
   (dispatch findRanges ranging #:indirect (at commands 0))
   (dispatch rasterize rasterizing)
   ;; The loss
+  (clear resetExposures exposures #:once #t #:when (and train exposure))
+  (dispatch applyExposure applyingExposure #:when (and train exposure))
   (dispatch score scoring)
   (dispatch ssimRows ssimRowing #:when dssim)
   (dispatch ssimColumns ssimColumning #:when dssim)
   (dispatch ssimGradRows ssimGradRowing #:when dssim)
   (dispatch ssimGradColumns ssimGradColumning #:when dssim)
+  (dispatch exposureGradients differentiatingExposure #:when (and train exposure))
+  (dispatch stepExposure steppingExposure #:when (and train exposure))
   (reduce totalLoss pixelLosses (at losses 0) #:op add #:count (* width height))  ; lossTotal
   (dispatch difference differencing #:when finiteDifferences)
   (reduce totalDelta lossDeltas (at losses 2) #:op add #:count (* width height) #:when finiteDifferences)
@@ -1248,6 +1271,7 @@
   (readback readCameras cameras #:once #t #:when (or inspect train))
   (readback readHistory history #:when train)
   (readback readTrained splats #:when train)
+  (readback readExposures exposures #:when (and train exposure))
   (readback readSplatCounts splatCounts)
   (readback readEmpty empty #:once #t #:when (and train emptySpace))
   ;; The densification's, for its test (programs/densify_test)

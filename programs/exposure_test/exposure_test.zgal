@@ -1,0 +1,154 @@
+;; Checks lib/exposure.zgal's kernels on the GPU against float64 references (make_case.py): one
+;; camera's exposure applied to a random render, its gradients from a random dL/dI', dL/dI, and an
+;; Adam step of its state, the other cameras' states left bit for bit. A second run (--overflowed)
+;; gives StepExposure a frame whose tile entries didn't fit, after which every state must be as it was.
+
+(import "../../lib/exposure.zgal")
+
+(compute-material FillCounts
+  (workgroup 1)
+  (bindings (counts (buffer-array uint write)))
+  (push (total uint) (capacity uint))
+  (compute
+   (write! (at counts countEntries) total)
+   (write! (at counts countTotal) total)
+   (write! (at counts countCapacity) capacity)))
+
+(graph ExposureTestGraph
+  (parameter pixels uint)
+  (parameter cameras uint)
+  (parameter camera uint)
+  (parameter lr float)
+  (parameter total uint)
+  (input renderFile path)
+  (input gradsFile path)
+  (input stateFile path)
+  (input exposedFile path)
+  (input backFile path)
+  (input sumsFile path)
+  (input afterFile path)
+
+  (buffer-file render vec4 renderFile)
+  (buffer-file grads vec4 gradsFile)
+  (buffer-file state ExposureState stateFile)
+  (buffer-file expectedExposed vec4 exposedFile)
+  (buffer-file expectedBack vec4 backFile)
+  (buffer-file expectedSums vec4 sumsFile)
+  (buffer-file expectedAfter ExposureState afterFile)
+  (buffer colours vec4 pixels #:frames per-frame)
+  (buffer pixelGrads vec4 pixels #:frames per-frame)
+  (buffer exposureParts vec4 512 #:frames per-frame)  ; two a workgroup of exposureGroups
+  (buffer exposures ExposureState cameras #:frames per-frame)
+  (buffer counts uint 3 #:frames per-frame)  ; countSize
+
+  (material filling FillCounts counts #:push ((total total) (capacity 10)) #:invocations (1))
+  (material applying ApplyExposure exposures colours #:push ((camera camera) (pixels pixels)) #:invocations (pixels))
+  (material differentiating ExposureGradients exposures colours pixelGrads exposureParts
+            #:push ((camera camera) (pixels pixels)) #:invocations (65536))  ; exposureGroups workgroups
+  (material stepping StepExposure exposures exposureParts counts #:push ((camera camera) (lr lr)) #:invocations (1))
+
+  (copy loadRender render colours)
+  (copy loadGrads grads pixelGrads)
+  (copy loadState state exposures)
+  (dispatch fill filling)
+  (dispatch apply applying)
+  (dispatch differentiate differentiating)
+  (dispatch advance stepping)
+  (readback readState state #:once #t)
+  (readback readExpectedExposed expectedExposed #:once #t)
+  (readback readExpectedBack expectedBack #:once #t)
+  (readback readExpectedSums expectedSums #:once #t)
+  (readback readExpectedAfter expectedAfter #:once #t)
+  (readback readColours colours)
+  (readback readPixelGrads pixelGrads)
+  (readback readExposureParts exposureParts)
+  (readback readExposures exposures))
+
+;; The largest component of |a - b|; a NaN counts as infinite
+(define (offBy [a : vec4] [b : vec4]) : float
+  (let* ([d (abs (- a b))]
+         [m (max (max d.x d.y) (max d.z d.w))])
+    (if (and (>= d.x 0.0) (>= d.y 0.0) (>= d.z 0.0) (>= d.w 0.0)) m 1e30)))
+
+;; The largest |a - b| of two states, the moments relative to their size (they reach tens)
+(define (stateOffBy [a : ExposureState] [b : ExposureState]) : float
+  (max (max (offBy a.gain b.gain) (offBy a.offset b.offset))
+       (* 0.02 (max (max (offBy a.gainM b.gainM) (offBy a.gainV b.gainV))
+                    (max (offBy a.offsetM b.offsetM) (offBy a.offsetV b.offsetV))))))
+
+(app ExposureTest
+  (parameter renderFile path)
+  (parameter gradsFile path)
+  (parameter stateFile path)
+  (parameter exposedFile path)
+  (parameter backFile path)
+  (parameter sumsFile path)
+  (parameter afterFile path)
+  (parameter pixels uint)
+  (parameter cameras uint)
+  (parameter camera uint)
+  (parameter lr float)
+  (parameter overflowed bool)
+  ;; Exits the program with status 1
+  (extern (fail) : void)
+  (state
+   (start (data ExposureState) (empty-data ExposureState))
+   (wantExposed (data vec4) (empty-data vec4))
+   (wantBack (data vec4) (empty-data vec4))
+   (wantSums (data vec4) (empty-data vec4))
+   (wantAfter (data ExposureState) (empty-data ExposureState))
+   (colours (data vec4) (empty-data vec4))
+   (back (data vec4) (empty-data vec4))
+   (parts (data vec4) (empty-data vec4))
+   (after (data ExposureState) (empty-data ExposureState)))
+  (on (read readState d) (with state #:start d))
+  (on (read readExpectedExposed d) (with state #:wantExposed d))
+  (on (read readExpectedBack d) (with state #:wantBack d))
+  (on (read readExpectedSums d) (with state #:wantSums d))
+  (on (read readExpectedAfter d) (with state #:wantAfter d))
+  (on (read readColours d) (with state #:colours d))
+  (on (read readPixelGrads d) (with state #:back d))
+  (on (read readExposureParts d) (with state #:parts d))
+  (on (read readExposures d) (with state #:after d))
+  (on (frame dt)
+    (cond
+      [(and (> frameLimit 0) (>= (+ frameNumber 1) frameLimit))
+       (begin (print! "exposure_test: FAILED, " frameLimit " frames weren't enough") (fail) state)]
+      [(and (= (count state.start) cameras) (= (count state.wantAfter) cameras) (= (count state.after) cameras)
+            (= (count state.wantExposed) pixels) (= (count state.wantBack) pixels) (= (count state.wantSums) 2)
+            (= (count state.colours) pixels) (= (count state.back) pixels) (= (count state.parts) (* exposureGroups (uint 2))))
+       (let* ([exposed (fold ([m 0.0]) ([i (range (uint 0) pixels)]) (max m (offBy (at state.colours i) (at state.wantExposed i))))]
+              [back (fold ([m 0.0]) ([i (range (uint 0) pixels)]) (max m (offBy (at state.back i) (at state.wantBack i))))]
+              [gainSum (fold ([s (vec4 0.0)]) ([w (range (uint 0) exposureGroups)]) (+ s (at state.parts (* w (uint 2)))))]
+              [offsetSum (fold ([s (vec4 0.0)]) ([w (range (uint 0) exposureGroups)]) (+ s (at state.parts (+ (* w (uint 2)) (uint 1)))))]
+              [sums (max (offBy gainSum (at state.wantSums 0)) (offBy offsetSum (at state.wantSums 1)))]
+              [own (stateOffBy (at state.after camera) (if overflowed (at state.start camera) (at state.wantAfter camera)))]
+              [others (fold ([m 0.0]) ([k (range (uint 0) cameras)])
+                        (if (= k camera) m (max m (stateOffBy (at state.after k) (at state.start k)))))]
+              [ok (and (<= exposed 1e-6) (<= back 1e-6) (<= sums 1e-4) (<= own (if overflowed 0.0 1e-5)) (= others 0.0))])
+         (print! "exposure_test: off by at most " exposed " in I', " back " in dL/dI, " sums " in the exposure's gradients, "
+                 own " in the camera's state, " others " in the others'")
+         (if ok
+             (begin (print! "exposure_test: passed") (quit!))
+             (begin (print! "exposure_test: FAILED") (fail)))
+         state)]
+      [else state]))
+  (run ExposureTestGraph (pixels pixels) (cameras cameras) (camera camera) (lr lr) (total (if overflowed 11 10))
+       (renderFile renderFile) (gradsFile gradsFile) (stateFile stateFile) (exposedFile exposedFile)
+       (backFile backFile) (sumsFile sumsFile) (afterFile afterFile)))
+
+(main ExposureTest
+  (about "Checks the per-image exposure's kernels against float64 references")
+  (timestep #:max 0.1 #:fixed 0.016)
+  (option renderFile "--render" "the render: vec4 floats a pixel" #:default "render.bin")
+  (option gradsFile "--grads" "dL/dI': vec4 floats a pixel" #:default "grads.bin")
+  (option stateFile "--state" "the cameras' exposure states" #:default "state.bin")
+  (option exposedFile "--exposed" "the expected I'" #:default "exposed.bin")
+  (option backFile "--back" "the expected dL/dI" #:default "back.bin")
+  (option sumsFile "--sums" "the expected gradients of the gain and the offset" #:default "sums.bin")
+  (option afterFile "--after" "the expected states after the step" #:default "after.bin")
+  (option pixels "--pixels" "the image's pixels" #:default 1 #:range (1 1048576))
+  (option cameras "--cameras" "the cameras" #:default 1 #:range (1 65536))
+  (option camera "--camera" "the camera used" #:default 0)
+  (option lr "--lr" "the learning rate" #:default 0.01)
+  (flag overflowed "--overflowed" "give the step a frame whose tile entries didn't fit: no state may change"))

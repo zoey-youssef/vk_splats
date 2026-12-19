@@ -23,6 +23,8 @@
   - `ssim_test`: the SSIM kernels against a float64 numpy reference (an image against itself,
     constant images, a random pair) and GPU finite differences, every check in the app
     ([below](#train-graph)).
+  - `exposure_test`: the per-image exposure's kernels against float64 references, every check in the
+    app ([below](#train-graph)).
   - `stream_test`: the stream decode kernels on fixture streams (every encoding, precision and SH
     degree, arriving in chunks) against an independent numpy reference, and the refused headers,
     every check in the app ([data-format.md](data-format.md#decode)).
@@ -43,6 +45,8 @@
   - `ssim.zgal`: the D-SSIM term's forward and backward kernels (a separable 11×11 Gaussian
     window), which add to the Loss kernel's per-pixel losses and gradients
     ([below](#train-graph)).
+  - `exposure.zgal`: the per-image exposure's kernels, which run around the loss's
+    ([below](#train-graph)); it imports `render_graph.zgal`.
   - `splat_stream.zgal`: the stream format's header, its check and its decode
     ([data-format.md](data-format.md#stream-files)); it imports `splat_math.zgal`.
   - `stream_check.zgal`: test kernels around that decode: `PoisonUnarrived` fills a stream
@@ -368,6 +372,14 @@ input).
    `lossEval`) pass λ = 0 to them, which makes them return at once. Their scratch (7 vec4s a
    pixel at `maxWidth` × `maxHeight`, 112 bytes) is `#:frames shared` (training's frames are
    serial: each steps the splats the next renders), and without `dssim` none of it is allocated.
+   With the `exposure` parameter (and `train`), each camera has a gain g and an offset o a channel
+   (`exposures`, an `ExposureState` a camera, `lib/exposure.zgal`), learned with the splats. In
+   the frames the app enables its nodes, `ApplyExposure` turns `colours`' .rgb in place into
+   I′ = g·I + o before Loss (the backward pass reads only its .w), and after the loss's last kernel
+   `ExposureGradients` sums dL/dg = Σ dL/dI′·I and dL/do = Σ dL/dI′ (256 workgroups' partial sums,
+   in a fixed order, so the same bits every run) and turns `pixelGrads` into dL/dI = g·dL/dI′;
+   `StepExposure` then takes an Adam step of the frame's camera alone, with that camera's moments
+   and step count, unless the frame's entries overflowed. The state starts at zeros, the identity.
 7. `TileLasts` (64-wide, grid stride over the tiles) writes each tile's start, last and end into
    `backwardRanges` (3 uints a tile), the last being the largest of its pixels' `lastEntries`.
    `BackwardRasterize`: one 16×16 workgroup per tile, as Rasterize. Each pixel starts at its
@@ -553,6 +565,10 @@ are read too, and `history` and the trained splats when the app enables `readHis
   cameras, probing the colour alone (the D-SSIM window spreads a flipped pixel's jump to its
   neighbours; [building-and-testing.md](building-and-testing.md#gradient-checks) says why).
   densify_test builds `TrainGraph` without `dssim`.
+- **Exposure tests** (`programs/exposure_test`): the three exposure kernels on a random 37×23 render,
+  dL/dI′ and states from its `make_case.py`, against float64 numpy: I′ and dL/dI within 1e-6, the
+  summed gradients within 1e-4, the camera's stepped state within 1e-5 and the others' unchanged, bit
+  for bit; and with an overflowed frame, no state changed.
 - **SSIM tests** (`programs/ssim_test`): the four SSIM kernels alone (λ = 1) on pairs from its
   `make_pair.py`, against the float64 numpy SSIM: an image against itself (32×32, within 1e-5;
   SSIM 1 and every gradient 0), constant images (32×32, within 2e-4; every pixel whose window lies inside the image has the
@@ -875,6 +891,10 @@ Its phases, in one graph:
    so far)`). The last iteration neither densifies nor resets: the reference scores and saves an
    iteration before its densification and reset ([departure 17](paper-conformance.md#departures)).
    A run ending soon after a reset still scores nearly reset opacities, as the reference would.
+   With `--exposure-lr <rate>` (0, off, by default) every training view learns its gain and offset
+   with that first rate, which falls to a tenth of it over the run; the program prints the gains'
+   range and mean at the end. They aren't written: the PLY's colours are the splats' own, and the
+   held-out views are scored without one, as they have none to learn.
    With `--empty-space <file>` (a grid from `tools/empty_space.py`, off by default), each
    densification also prunes the splats centred in space the cameras saw through, and the same
    frame runs every `--densify-interval` after `--densify-until` too, as a prune alone (no gradient
@@ -943,6 +963,10 @@ splat_train reported, which checks the readback, the PSNR, the count and the exp
 - **empty**: 101 iterations densifying until 50, with a grid that calls half the scene's box empty:
   one densification and three prunes, and under 1 % of the splats left in empty cells, against over
   10 % in cut's whole run, without the grid; a file that isn't a grid is refused.
+- **exposure**: the true splats, with the training images' channels scaled by 0.75 to 1.25 each, the
+  held-out ones not: 100 iterations with `--exposure-lr 0.1` must learn gains past 0.9 and 1.1, with
+  means within 0.04 of the true ones, and score at least 2 dB more held out than without (45.07
+  against 40.45 dB on MoltenVK).
 - **last**: from perturb's start, 300 iterations densifying from 100 with `--reset-interval 300`:
   iteration 200 densifies, and 300, the last, would densify and reset if it weren't (the reference
   scores and saves an iteration before its densification and reset). It requires exactly one

@@ -1,0 +1,106 @@
+;; Per-image exposure: a camera whose exposure and white balance change from image to image (a
+;; phone's video) shows one surface in several colours, which splats can only fit with haze or with
+;; view dependence. Each camera gets a gain and an offset a channel, learned with the splats: the
+;; loss compares
+;;     I' = g I + o
+;; with the image, I the render (the reference code's optional exposure is a 3x4 affine colour
+;; matrix; this is its diagonal and its offset). The kernels run around the loss's, in place:
+;;   1. ApplyExposure: colours' .rgb from I to I' (the transmittance in .w stays: the backward pass
+;;      reads only it);
+;;   (the loss's kernels: pixelGrads = dL/dI')
+;;   2. ExposureGradients: dL/dg = sum dL/dI' I and dL/do = sum dL/dI' over the pixels, with I
+;;      recovered as (I' - o) / g, and pixelGrads from dL/dI' to dL/dI = g dL/dI';
+;;   3. StepExposure: an Adam step of the frame's camera. Each camera has its own moments and step
+;;      count, since its exposure only gets a gradient in its own frames.
+;; The state's zeros are the identity, so a clear starts it. Nothing fixes the overall gain (the
+;; splats could be darker and every gain higher), but starting at the identity keeps it near 1.
+
+(import "render_graph.zgal")
+
+(struct ExposureState
+  (gain vec4)       ; g - 1 a channel; .w the camera's steps so far
+  (offset vec4)     ; o
+  (gainM vec4) (gainV vec4) (offsetM vec4) (offsetV vec4))
+
+;; The least a gain may be, so (I' - o) / g stays finite
+(define exposureGainMin 0.1)
+
+(define (exposureGain [e : ExposureState]) : vec3
+  (max (+ (.xyz e.gain) (vec3 1.0)) (vec3 exposureGainMin)))
+
+(compute-material ApplyExposure
+  (workgroup 256)
+  (bindings
+   (exposures (buffer-array ExposureState read))
+   (colours (buffer-array vec4 read-write)))
+  (push (camera uint) (pixels uint))
+  (compute
+   (let* ([e (at exposures camera)]
+          [g (exposureGain e)])
+     (for ([i (range globalInvocationId.x pixels (* 256 workgroupCount.x))])
+       (let* ([c (at colours i)])
+         (write! (at colours i) (vec4 (+ (* g c.xyz) e.offset.xyz) c.w)))))))
+
+;; The exposure's gradients are summed in a fixed order, so they're the same bits on every run:
+;; always exposureGroups workgroups of 256 (dispatch 65536 invocations), each invocation over its
+;; pixels, each workgroup over its invocations into its two parts, and StepExposure over the parts
+(define exposureGroups (uint 256))
+
+(compute-material ExposureGradients
+  (workgroup 256)
+  (bindings
+   (exposures (buffer-array ExposureState read))
+   (colours (buffer-array vec4 read))          ; I'
+   (pixelGrads (buffer-array vec4 read-write))
+   (exposureParts (buffer-array vec4 write)))  ; dL/dg and dL/do of workgroup w at 2 w and 2 w + 1
+  (push (camera uint) (pixels uint))
+  (shared
+   (gainSums (array vec4 256))
+   (offsetSums (array vec4 256)))
+  (compute
+   (let* ([e (at exposures camera)]
+          [g (exposureGain e)]
+          [(gainSum offsetSum)
+           (fold ([gs (vec3 0.0)] [os (vec3 0.0)]) ([i (range globalInvocationId.x pixels (* 256 exposureGroups))])
+             (let* ([d (.xyz (at pixelGrads i))]
+                    [render (/ (- (.xyz (at colours i)) e.offset.xyz) g)])
+               (write! (at pixelGrads i) (vec4 (* g d) 0.0))
+               (values (+ gs (* d render)) (+ os d))))])
+     (write! (at gainSums localInvocationId.x) (vec4 gainSum 0.0))
+     (write! (at offsetSums localInvocationId.x) (vec4 offsetSum 0.0))
+     (barrier!)
+     (when (= localInvocationId.x (uint 0))
+       (write! (at exposureParts (* workgroupId.x (uint 2))) (fold ([s (vec4 0.0)]) ([k (range (uint 0) (uint 256))]) (+ s (at gainSums k))))
+       (write! (at exposureParts (+ (* workgroupId.x (uint 2)) (uint 1)))
+               (fold ([s (vec4 0.0)]) ([k (range (uint 0) (uint 256))]) (+ s (at offsetSums k))))))))
+
+;; A camera's state after an Adam step (beta 0.9 and 0.999, as the splats') with the gradients of
+;; its gain and offset
+(define (steppedExposure [e : ExposureState] [gainGrad : vec3] [offsetGrad : vec3] [lr : float]) : ExposureState
+  (let* ([t (+ e.gain.w 1.0)]
+         [b1 (- 1.0 (pow 0.9 t))]
+         [b2 (- 1.0 (pow 0.999 t))]
+         [gm (+ (* 0.9 e.gainM.xyz) (* 0.1 gainGrad))]
+         [gv (+ (* 0.999 e.gainV.xyz) (* 0.001 gainGrad gainGrad))]
+         [om (+ (* 0.9 e.offsetM.xyz) (* 0.1 offsetGrad))]
+         [ov (+ (* 0.999 e.offsetV.xyz) (* 0.001 offsetGrad offsetGrad))])
+    (ExposureState (vec4 (- e.gain.xyz (* lr (/ (/ gm b1) (+ (sqrt (/ gv b2)) (vec3 1e-15))))) t)
+                   (vec4 (- e.offset.xyz (* lr (/ (/ om b1) (+ (sqrt (/ ov b2)) (vec3 1e-15))))) 0.0)
+                   (vec4 gm 0.0) (vec4 gv 0.0) (vec4 om 0.0) (vec4 ov 0.0))))
+
+;; Like Adam, it skips a frame whose tile entries didn't fit: its render misses splats
+(compute-material StepExposure
+  (workgroup 1)
+  (bindings
+   (exposures (buffer-array ExposureState read-write))
+   (exposureParts (buffer-array vec4 read))
+   (counts (buffer-array uint read)))
+  (push (camera uint) (lr float))
+  (compute
+   (when (<= (at counts countTotal) (at counts countCapacity))
+     (write! (at exposures camera)
+             (steppedExposure (at exposures camera)
+                              (fold ([s (vec3 0.0)]) ([w (range (uint 0) exposureGroups)]) (+ s (.xyz (at exposureParts (* w (uint 2))))))
+                              (fold ([s (vec3 0.0)]) ([w (range (uint 0) exposureGroups)])
+                                (+ s (.xyz (at exposureParts (+ (* w (uint 2)) (uint 1))))))
+                              lr)))))

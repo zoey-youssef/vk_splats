@@ -48,6 +48,11 @@
 #     densifying until 50: it must densify at 25 and prune alone at 50, 75 and 100, and leave under
 #     1 % of the splats in empty cells (they move one step after the last prune), where cut's whole
 #     run, without the grid, leaves over 10 %; a file that isn't a grid must be refused;
+#   - exposure: the true splats, with each training image's channels scaled by its own gains, 0.75
+#     to 1.25 (the held-out ones' untouched), trained for 100 iterations with and without
+#     --exposure-lr 0.1: the gains it reports must spread past 0.9 and 1.1, with each channel's mean
+#     within 0.04 of the true one's, and it must score at least 2 dB more on the held-out views
+#     (45.07 against 40.45 on MoltenVK);
 #   - max-entries: a run whose frames need more than --max-entries 1000 must fail, saying so.
 # perturb and sparse train on (1 - 0.2) L1 + 0.2 D-SSIM (--lambda-dssim's default); on L1 alone they scored 35.9
 # and 32.9 dB, the loss falling 16.3 and 8.8 times.
@@ -228,6 +233,44 @@ if empty_run refused "$out/chunks/start/splats.bin"; then fail "a file that isn'
 grep -q "isn't a grid" "$log" || fail "a file that isn't a grid wasn't refused by name"
 log=
 echo "splat_train: --empty-space leaves $with per mille of the splats in empty space ($without without it)"
+
+# Per-image exposure: the training images' gains differ, the held-out images have none, and the
+# splats start as the ones that made them, so only the exposures are off
+dir="$out/exposure"
+mkdir -p "$dir"
+cp -R "$out/chunks/start" "$dir/start"
+cp "$out/gt/splats.bin" "$dir/start/splats.bin"
+"$python" -c "
+import json, sys
+import numpy as np
+scene = sys.argv[1]
+manifest = json.load(open(scene + '/manifest.json'))
+pixels = np.fromfile(scene + '/images_0.bin', np.uint8).reshape(-1, 4)
+gains = np.random.default_rng(0).uniform(0.75, 1.25, (len(manifest['cameras']), 3))
+for k in manifest['train']:
+    c = manifest['cameras'][k]
+    image = pixels[c['pixelOffset']:][:c['width'] * c['height'], :3]
+    image[:] = np.clip(np.rint(image * gains[k]), 0, 255)
+pixels.tofile(scene + '/images_0.bin')
+g = gains[manifest['train']]
+print(g.min(), g.max(), *g.mean(0))" "$dir/start" > "$dir/gains.txt" || fail "scaling the training images"
+for lr in 0 0.1; do
+    log="$dir/$lr.log"
+    # shellcheck disable=SC2046 # the arguments are words without spaces
+    SPLAT_TRAIN_PLY="$dir/$lr.ply" program --validation --frames 164 $("$python" tools/scene_args.py --train "$dir/start") \
+        --iterations 100 --initial-entries 20000 --max-splats 4096 --max-screen-size 20 --sh-degree 0 \
+        --densify-until 0 --exposure-lr "$lr" > "$log" 2>&1 || fail "the run with --exposure-lr $lr exited with $?"
+done
+psnr() { sed -n 's/.*held-out PSNR \([0-9.]*\) dB.*/\1/p' "$dir/$1.log"; }
+grep 'exposure gains' "$log" || fail "the run with --exposure-lr didn't report its gains"
+sed -n 's/.*exposure gains \([0-9.]*\) to \([0-9.]*\), mean \([0-9. ]*\)(.*/\1 \2 \3/p' "$log" | cat "$dir/gains.txt" - |
+    LC_ALL=C awk 'NR == 1 { split($0, t) } NR == 2 { n = NF; for (k = 3; k <= 5; k++) if ($k - t[k] > 0.04 || t[k] - $k > 0.04) bad = 1
+                                          if ($1 > 0.9 || $2 < 1.1) bad = 1 }
+                  END { exit !(n == 5 && !bad) }' || fail "the gains learned aren't near the true ones: $(cat "$dir/gains.txt")"
+LC_ALL=C awk -v with="$(psnr 0.1)" -v without="$(psnr 0)" 'BEGIN { exit !(with >= without + 2) }' ||
+    fail "the held-out PSNR is $(psnr 0.1) dB with --exposure-lr, $(psnr 0) without"
+log=
+echo "splat_train: images of different exposures score $(psnr 0.1) dB held out with --exposure-lr, $(psnr 0) without"
 
 # A frame needing more than --max-entries fails the run, naming the cap
 dir="$out/max-entries"

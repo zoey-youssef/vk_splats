@@ -176,6 +176,7 @@
   (parameter maxScreenSizeGiven bool)
   (parameter emptyFile path)
   (parameter emptySpace bool)
+  (parameter exposureLr float)
   ;; Writes the splats as an INRIA PLY (to $SPLAT_TRAIN_PLY, or splat_train.ply)
   (extern (exportPly [splats : (data Splat)]) : void)
   ;; The most bytes one storage buffer may bind on this device (4294967295 at most)
@@ -199,6 +200,7 @@
    (mostEntries uint 0)
    (history (data float) (empty-data float))
    (trained (data Splat) (empty-data Splat))
+   (exposures (data ExposureState) (empty-data ExposureState))  ; with --exposure-lr
    ;; The densifications run so far (Adam's steps are the iterations less these), the newest
    ;; splat counts read, and the densifications already printed
    (densifications uint 0)
@@ -225,6 +227,8 @@
     (if (= state.phase phaseReading) (with state #:history d) state))
   (on (read readTrained d)
     (if (= state.phase phaseReading) (with state #:trained d) state))
+  (on (read readExposures d)
+    (if (= state.phase phaseReading) (with state #:exposures d) state))
   (on (read readSplatCounts d)
     (begin
       (when (> (at d splatDensifies) state.reported)
@@ -335,7 +339,8 @@
       ;; report and write them
       [(and (= (count state.history) (+ iterations cameraCount)) (> (count state.counts) splatAdded)
             (= (at state.counts splatDensifies) state.densifications)
-            (>= (count state.trained) (at state.counts splatActive)))
+            (>= (count state.trained) (at state.counts splatActive))
+            (or (<= exposureLr 0.0) (= (count state.exposures) cameraCount)))
        (let* ([h state.history]
               ;; The buffer holds --max-splats; the splats in use are its first ones
               [inUse (at state.counts splatActive)]
@@ -370,6 +375,15 @@
          (print! "splat_train: " inUse " splats in use (from " splatCount ", at most " maxSplats "), "
                  state.densifications " densifications, " (at state.counts splatOverflow)
                  " additions dropped for --max-splats")
+         ;; The training views' gains: their mean says how far the splats' own brightness drifted
+         (when (> exposureLr 0.0)
+           (let* ([n (float (count state.train))]
+                  [(total least most)
+                   (fold ([total (vec3 0.0)] [least 1e30] [most -1e30]) ([i (range (uint 0) (count state.train))])
+                     (let* ([g (exposureGain (at state.exposures (at state.train i)))])
+                       (values (+ total g) (min least (min g.x (min g.y g.z))) (max most (max g.x (max g.y g.z))))))])
+             (print! "splat_train: exposure gains " least " to " most ", mean " (/ total.x n) " " (/ total.y n) " " (/ total.z n)
+                     " (red, green, blue)")))
          (exportPly trained)
          (cond
            [(not (and lossesFinite splatsFinite))
@@ -400,6 +414,9 @@
        (capacity state.capacity) (background (vec3 background))
        (loss (if (= state.phase phaseTraining) lossL1 lossEval))
        (dssim (> lambdaDssim 0.0)) (dssimWeight lambdaDssim)
+       ;; The exposures' learning rate falls tenfold over the run, as the position's does a hundredfold
+       (exposure (> exposureLr 0.0)) (exposureCameras cameraCount)
+       (exposureLr (decayedLr state.iteration (max exposureLr 1e-12) (* 0.1 (max exposureLr 1e-12)) state.last))
        (probe 0) (perturbSplat 0) (perturbField perturbNone) (perturbDelta 0.0)
        (train #t) (historySize (+ iterations cameraCount))
        (historySlot (if (= state.phase phaseTraining) (- state.iteration (uint 1)) (+ iterations state.view)))
@@ -425,6 +442,9 @@
                   (backwardPreprocess (iterating state.phase state.iteration))
                   (adam (and (iterating state.phase state.iteration)
                              (not (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace))))
+                  (applyExposure (iterating state.phase state.iteration))
+                  (exposureGradients (iterating state.phase state.iteration))
+                  (stepExposure (iterating state.phase state.iteration))
                   (record (or (iterating state.phase state.iteration) (= state.phase phaseEvaluating)))
                   (densifyPrepare (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
                   (densifyMark (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
@@ -499,6 +519,8 @@
   (option opacityLr "--opacity-lr" "the opacity logit's learning rate" #:default 0.025)
   (option scalingLr "--scaling-lr" "the log-scales' learning rate" #:default 0.005)
   (option rotationLr "--rotation-lr" "the quaternion's learning rate" #:default 0.001)
+  (option exposureLr "--exposure-lr" "learn a gain and an offset a channel for each training view, with this first learning rate (it falls to a tenth of it; 0, the default: none)"
+          #:default 0.0 #:range (0.0 1.0))
   (option densifyFrom "--densify-from" "densify after this iteration (the reference's 500)" #:default 500
           #:range (0 1000000))
   (option densifyUntil "--densify-until" "densify and reset the opacity before this iteration (the reference's 15000; 0 never)"

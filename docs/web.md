@@ -37,6 +37,7 @@ without subgroups embedded in `splat_render.zgal.ts`):
 | DensifyMark, DensifyMarkEmpty | 5 | 1, 0 | 0 | 0 | 64 |
 | DensifyScatter, DensifyScatterMoments | 5 | 1 | 0 | 0 | 64 |
 | ResetOpacity | 4 | 0 | 0 | 0 | 64 |
+| ApplyExposure, ExposureGradients, StepExposure | 2, 4, 3 | 1 | 0 | 0, 8192 B (2 × 256 × 16), 0 | 256, 256, 1 |
 | Perturb, LossDelta (grad_test only) | 3, 8 (at the limit) | 1 | 0 | 0 | 1, 256 |
 | Prepare, Difference (ssim_test only) | 5, 3 | 1 | 0 | 0 | 256 |
 | PlanDecode | 4 | 1 | 0 | 0 | 1 |
@@ -91,7 +92,7 @@ components of one storage element; TileRanges' tile ranges are two `uint`s a til
   `build/web-check/grad_test_check`, and a copy with the opacity gradients raised by 1% must fail.
   The finite differences themselves run in the app, the same on both.
 - **densify_test**: every run of the native test; its checks are in the app.
-- **ssim_test**: every run of the native test; its checks are in the app.
+- **ssim_test** and **exposure_test**: every run of the native test; the checks are in the app.
 - **stream_test**: every run of the native test; its checks, `checkStreamHeader` among them, are
   in the app, so the web runs the TypeScript export.
 - **splat_view**: the native test (S3 against splat_render's goldens and full against web
