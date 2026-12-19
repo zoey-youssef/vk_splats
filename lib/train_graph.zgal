@@ -784,6 +784,48 @@
          (write! (at slots i) (if (= a densifyPrune) (uint 0) (uint 1)))
          (write! (at slots (+ n (uint 1) i)) (if (> a densifyKeep) (uint 1) (uint 0))))))))
 
+;; Space known to be empty (tools/empty_space.py's empty.bin, docs/data-format.md): a grid of cubic
+;; cells, a bit each, after a header of emptyHeaderWords words: emptyVersion, the cells along x, y
+;; and z, and the cell's size and the grid's low corner (x, y, z), as floats' bits. Cell (x, y, z)
+;; is bit x + nx (y + ny z), the lowest bits of each word first; 1 for empty.
+(define emptyVersion (uint 1))
+(define emptyHeaderWords (uint 8))
+
+;; The grid's words, with its header
+(define (emptyWords [cells : uvec3]) : uint
+  (+ emptyHeaderWords (/ (+ (* cells.x cells.y cells.z) (uint 31)) (uint 32))))
+
+;; The bit of the cell holding a position, or 0xFFFFFFFF outside the grid (or for a NaN)
+(define (emptyCell [position : vec3] [cells : uvec3] [size : float] [origin : vec3]) : uint
+  (let* ([q (/ (- position origin) size)])
+    (if (and (>= q.x 0.0) (>= q.y 0.0) (>= q.z 0.0)
+             (< q.x (float cells.x)) (< q.y (float cells.y)) (< q.z (float cells.z)))
+        (+ (uint q.x) (* cells.x (+ (uint q.y) (* cells.y (uint q.z)))))
+        (bitnot (uint 0)))))
+
+;; The empty-space prune, after DensifyMark: a splat whose centre is in an empty cell is pruned,
+;; whatever DensifyMark chose (so it isn't cloned or split either)
+(compute-material DensifyMarkEmpty
+  (workgroup 64)
+  (bindings
+   (splats (buffer-array Splat read))
+   (empty (buffer-array uint read))
+   (splatCounts (buffer-array uint read))
+   (actions (buffer-array uint write))
+   (slots (buffer-array uint write)))
+  (compute
+   (let* ([n (at splatCounts splatActive)]
+          [cells (uvec3 (at empty 1) (at empty 2) (at empty 3))]
+          [size (uintBitsToFloat (at empty 4))]
+          [origin (vec3 (uintBitsToFloat (at empty 5)) (uintBitsToFloat (at empty 6)) (uintBitsToFloat (at empty 7)))])
+     (for ([i (range globalInvocationId.x n (* splatGroupSize workgroupCount.x))])
+       (let* ([c (emptyCell (.position (at splats i)) cells size origin)])
+         (when (not= c (bitnot (uint 0)))
+           (when (not= (bitand (shr (at empty (+ emptyHeaderWords (/ c (uint 32)))) (remainder c (uint 32))) (uint 1)) (uint 0))
+             (write! (at actions i) densifyPrune)
+             (write! (at slots i) (uint 0))
+             (write! (at slots (+ n (uint 1) i)) (uint 0)))))))))
+
 ;; The scatter: each splat's (from previous, the splats before) into its slots. capacity is the
 ;; splat buffer's (maxSplats), seed the split's
 (compute-material DensifyScatter
@@ -970,6 +1012,10 @@
   (input screenPrune (per-frame uint))
   (input maxScreenSize (per-frame uint))
   (input densifySeed (per-frame uint))
+  ;; Whether a densification also prunes the splats in empty space (DensifyMarkEmpty), and the grid
+  ;; (read only then): the app must check its header and size (readEmpty) before the first one
+  (parameter emptySpace bool)
+  (input emptyFile path)
 
   ;; The buffers' sizes; this frame's are (/ (+ width 15) 16) and so on, written out where used
   (constant maxTileCount (* (/ (+ maxWidth 15) 16) (/ (+ maxHeight 15) 16)))
@@ -979,6 +1025,7 @@
   (constant chunkSize (max (min chunkEntries 3145728) 1))  ; trainChunkEntriesMax
   (constant chunkPasses (min (/ (+ entryMost (- chunkSize 1)) chunkSize) 64))  ; trainChunkPassesMax
 
+  (buffer-file empty uint emptyFile #:when (and train emptySpace))
   ;; The splats: the file's, copied once into the first splatCount of `splats`
   (buffer-file splatSource Splat splatFile)
   (buffer splats Splat maxSplats #:frames shared)
@@ -1055,6 +1102,7 @@
             #:push ((threshold densifyThreshold) (cloneScale cloneScale) (pruneScale pruneScale)
                     (screenPrune screenPrune) (maxScreenSize maxScreenSize))
             #:when train)
+  (material markingEmpty DensifyMarkEmpty splats empty splatCounts actions slots #:when (and train emptySpace))
   (material scattering DensifyScatter (previous parameterGradients) actions slots splatCounts splats
             #:push ((capacity maxSplats) (seed densifySeed)) #:when train)
   (material scatteringFirst DensifyScatterMoments (previous parameterGradients) actions slots splatCounts (moments adamM)
@@ -1178,6 +1226,7 @@
   ;; after the backward pass (whose statistics they include) and instead of Adam
   (dispatch densifyPrepare preparing #:enabled #f #:when train)
   (dispatch densifyMark marking #:indirect (at splatCommands 0) #:enabled #f #:when train)
+  (dispatch densifyMarkEmpty markingEmpty #:indirect (at splatCommands 0) #:enabled #f #:when (and train emptySpace))
   (exclusive-scan densifyScan slots slots #:op add #:count (at splatCounts 2) #:enabled #f #:when train)  ; splatSlots
   (copy densifyCopySplats splats parameterGradients #:enabled #f #:when train)
   (dispatch densifyScatter scattering #:indirect (at splatCommands 0) #:enabled #f #:when train)
@@ -1200,6 +1249,7 @@
   (readback readHistory history #:when train)
   (readback readTrained splats #:when train)
   (readback readSplatCounts splatCounts)
+  (readback readEmpty empty #:once #t #:when (and train emptySpace))
   ;; The densification's, for its test (programs/densify_test)
   (readback readFirstMoments adamM #:when (and inspect train))
   (readback readSecondMoments adamV #:when (and inspect train))

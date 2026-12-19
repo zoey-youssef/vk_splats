@@ -145,3 +145,30 @@ TEST_CASE("the reset's opacity logit is logit(0.01)") {
     CHECK(dt::resetOpacityLogit == doctest::Approx(std::log(0.01 / 0.99)).epsilon(1e-6));
     CHECK(dt::sigmoid(dt::resetOpacityLogit) == doctest::Approx(0.01f).epsilon(1e-5));
 }
+
+TEST_CASE("emptyCell: the bit of the cell holding a position, x fastest, and none outside the grid") {
+    const glm::uvec3 cells(4, 3, 2);
+    const glm::vec3 origin(-1.0f, 2.0f, 0.5f);
+    auto cell = [&](float x, float y, float z) { return dt::emptyCell(glm::vec3(x, y, z), cells, 0.5f, origin); };
+    CHECK(cell(-1.0f, 2.0f, 0.5f) == 0);
+    CHECK(cell(-0.51f, 2.49f, 0.99f) == 0);
+    CHECK(cell(-0.49f, 2.0f, 0.5f) == 1);
+    CHECK(cell(-1.0f, 2.51f, 0.5f) == 4);
+    CHECK(cell(-1.0f, 2.0f, 1.01f) == 12);
+    CHECK(cell(0.99f, 3.49f, 1.49f) == 23);
+    for (uint32_t k = 0; k < 24; ++k) {
+        const glm::vec3 centre = origin + 0.5f * (glm::vec3(k % 4, k / 4 % 3, k / 12) + 0.5f);
+        CHECK(cell(centre.x, centre.y, centre.z) == k);
+    }
+    const uint32_t none = 0xFFFFFFFFu;
+    CHECK(cell(-1.01f, 2.0f, 0.5f) == none);
+    CHECK(cell(-1.0f, 1.99f, 0.5f) == none);
+    CHECK(cell(-1.0f, 2.0f, 0.49f) == none);
+    CHECK(cell(1.0f, 2.0f, 0.5f) == none);
+    CHECK(cell(-1.0f, 3.5f, 0.5f) == none);
+    CHECK(cell(-1.0f, 2.0f, 1.5f) == none);
+    CHECK(cell(std::nanf(""), 2.0f, 0.5f) == none);
+    CHECK(dt::emptyWords(glm::uvec3(4, 3, 2)) == 9);
+    CHECK(dt::emptyWords(glm::uvec3(4, 4, 2)) == 9);
+    CHECK(dt::emptyWords(glm::uvec3(11, 3, 1)) == 10);
+}

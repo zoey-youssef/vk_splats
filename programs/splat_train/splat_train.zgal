@@ -75,6 +75,15 @@
 (define (densifying [t : uint] [last : uint] [from : uint] [until : uint] [interval : uint]) : bool
   (and (> t from) (< t until) (< t last) (= (remainder t (max interval (uint 1))) (uint 0))))
 
+;; Whether iteration t of last prunes without densifying: with an empty-space grid, after --densify-until
+;; at the same interval, so nothing settles in empty space while the splats refine
+(define (pruning [t : uint] [last : uint] [from : uint] [until : uint] [interval : uint] [emptySpace : bool]) : bool
+  (and emptySpace (>= t until) (> t from) (< t last) (= (remainder t (max interval (uint 1))) (uint 0))))
+
+;; Whether iteration t runs the densification's nodes: densifying or pruning
+(define (rebuilding [t : uint] [last : uint] [from : uint] [until : uint] [interval : uint] [emptySpace : bool]) : bool
+  (or (densifying t last from until interval) (pruning t last from until interval emptySpace)))
+
 ;; Whether iteration t of last resets the opacity (the reference's: every interval before until,
 ;; and at from with a white background), except the last, as densifying
 (define (resetting [t : uint] [last : uint] [from : uint] [until : uint] [interval : uint] [white : bool]) : bool
@@ -165,6 +174,8 @@
   (parameter resetInterval uint)
   (parameter maxScreenSize uint)
   (parameter maxScreenSizeGiven bool)
+  (parameter emptyFile path)
+  (parameter emptySpace bool)
   ;; Writes the splats as an INRIA PLY (to $SPLAT_TRAIN_PLY, or splat_train.ply)
   (extern (exportPly [splats : (data Splat)]) : void)
   ;; The most bytes one storage buffer may bind on this device (4294967295 at most)
@@ -175,6 +186,7 @@
    (phase uint phaseLoading)
    (last uint 0)                              ; the iterations this run trains (trainedIterations)
    (cameras (data Camera) (empty-data Camera))
+   (empty (data uint) (empty-data uint))      ; the empty-space grid, with emptySpace
    (train (data uint) (empty-data uint))      ; the training views
    (test (data uint) (empty-data uint))       ; the held-out views
    (stack (data uint) (empty-data uint))      ; the training views this epoch hasn't popped
@@ -194,6 +206,8 @@
    (reported uint 0))
   (on (read readCameras d)
     (if (= state.phase phaseLoading) (with state #:cameras d) state))
+  (on (read readEmpty d)
+    (if (= state.phase phaseLoading) (with state #:empty d) state))
   (on (read readCounts d)
     (if (not (counting state.phase state.iteration))
         state
@@ -244,7 +258,7 @@
          state)]
       ;; 0: check the cameras once they've arrived, then start training
       [(= state.phase phaseLoading)
-       (if (= (count state.cameras) 0)
+       (if (or (= (count state.cameras) 0) (and emptySpace (= (count state.empty) 0)))
            state
            (let* ([cams state.cameras]
                   [imaged (collect ([i (range (uint 0) (count cams))]) i
@@ -254,6 +268,14 @@
                   [batched (fold ([ok #t]) ([j (range (uint 0) (count imaged))])
                              (and ok (= (.imageBatch (at cams (at imaged j))) (uint 0))))]
                   [last (trainedIterations iterations frameLimit frameNumber (count test))]
+                  ;; Whether the grid is one: its version, and the size its cells need (counted in
+                  ;; floats first, as their product could overflow a uint)
+                  [e state.empty]
+                  [emptyOk (or (not emptySpace)
+                               (and (> (count e) emptyHeaderWords) (= (at e 0) emptyVersion)
+                                    (< (* (float (at e 1)) (float (at e 2)) (float (at e 3))) 4e9)
+                                    (> (uintBitsToFloat (at e 4)) 0.0)
+                                    (= (count e) (emptyWords (uvec3 (at e 1) (at e 2) (at e 3))))))]
                   [sized (fold ([ok #t]) ([j (range (uint 0) (count imaged))])
                            (let* ([c (at cams (at imaged j))])
                              (and ok (<= c.size.x maxWidth) (<= c.size.y maxHeight)
@@ -281,6 +303,9 @@
                [(= (count train) 0)
                 (begin (print! "splat_train: FAILED, the scene has no training view (a camera with an image, not held out)")
                        (fail) state)]
+               [(not emptyOk)
+                (begin (print! "splat_train: FAILED, --empty-space isn't a grid tools/empty_space.py wrote (its header or size is wrong)")
+                       (fail) state)]
                [(= last (uint 0))
                 (begin (print! "splat_train: FAILED, --frames " frameLimit " leaves no frame to train in: it must cover the "
                                "iterations, the " (count test) " test views and about 20 more")
@@ -299,7 +324,7 @@
               [pick (remainder (pcgHash (+ (pcgHash seed) t)) (count pool))])
          (with state #:iteration t #:camera (at pool pick)
                #:densifications (+ state.densifications
-                                   (if (densifying t state.last densifyFrom densifyUntil densifyInterval) (uint 1) (uint 0)))
+                                   (if (rebuilding t state.last densifyFrom densifyUntil densifyInterval emptySpace) (uint 1) (uint 0)))
                #:stack (collect ([j (range (uint 0) (count pool))]) (at pool j) #:when (not= j pick))))]
       [(and (or (= state.phase phaseTraining) (= state.phase phaseEvaluating))
             (< (if (= state.phase phaseTraining) (uint 0) (+ state.view (uint 1))) (count state.test)))
@@ -386,7 +411,9 @@
        (rotationLr rotationLr)
        ;; The densification's: the reference's percent_dense x extent and 0.1 x extent; the size
        ;; prunes after the first reset; a seed for each densification
-       (densifyThreshold densifyThreshold) (cloneScale (* percentDense extent)) (pruneScale (* 0.1 extent))
+       (emptySpace emptySpace) (emptyFile emptyFile)
+       ;; No gradient reaches a pruning frame's threshold
+       (densifyThreshold (if (< state.iteration densifyUntil) densifyThreshold 1e30)) (cloneScale (* percentDense extent)) (pruneScale (* 0.1 extent))
        (screenPrune (if (> state.iteration resetInterval) (uint 1) (uint 0))) (maxScreenSize maxScreenSize)
        (densifySeed (pcgHash (+ (pcgHash (+ seed (uint 1))) state.iteration)))
        #:enabled ((findLasts (iterating state.phase state.iteration))
@@ -397,19 +424,20 @@
                   (gather (iterating state.phase state.iteration))
                   (backwardPreprocess (iterating state.phase state.iteration))
                   (adam (and (iterating state.phase state.iteration)
-                             (not (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval))))
+                             (not (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace))))
                   (record (or (iterating state.phase state.iteration) (= state.phase phaseEvaluating)))
-                  (densifyPrepare (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyMark (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyScan (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyCopySplats (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyScatter (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyCopyFirstMoments (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyScatterFirst (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyCopySecondMoments (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyScatterSecond (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyFinish (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
-                  (densifyClear (and (iterating state.phase state.iteration) (densifying state.iteration state.last densifyFrom densifyUntil densifyInterval)))
+                  (densifyPrepare (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyMark (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyMarkEmpty (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyScan (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyCopySplats (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyScatter (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyCopyFirstMoments (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyScatterFirst (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyCopySecondMoments (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyScatterSecond (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyFinish (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
+                  (densifyClear (and (iterating state.phase state.iteration) (rebuilding state.iteration state.last densifyFrom densifyUntil densifyInterval emptySpace)))
                   (resetOpacity (and (iterating state.phase state.iteration)
                                      (resetting state.iteration state.last densifyFrom densifyUntil resetInterval
                                                 (>= background 1.0))))
@@ -486,4 +514,6 @@
   ;; Required: the reference's code means to prune splats past 20 px on screen after the first
   ;; reset but never does (it clears the radii first), so neither value is the obvious default
   (option maxScreenSize "--max-screen-size" "required: after the first reset, prune a splat whose radius passed this many pixels (the reference's intent, 20; 0 none, what it does)"
-          #:default 0 #:range (0 65535) #:given maxScreenSizeGiven))
+          #:default 0 #:range (0 65535) #:given maxScreenSizeGiven)
+  (option emptyFile "--empty-space" "a grid of the space known to be empty (tools/empty_space.py's empty.bin): each densification prunes the splats centred in it, and so does every --densify-interval after --densify-until"
+          #:default "" #:given emptySpace))

@@ -34,7 +34,7 @@ without subgroups embedded in `splat_render.zgal.ts`):
 | Adam | 6 | 1 | 0 | 0 | 64 |
 | Record | 3 | 1 | 0 | 0 | 1 |
 | DensifyPrepare, DensifyFinish | 2, 3 | 0, 1 | 0 | 0 | 1 |
-| DensifyMark | 5 | 1 | 0 | 0 | 64 |
+| DensifyMark, DensifyMarkEmpty | 5 | 1, 0 | 0 | 0 | 64 |
 | DensifyScatter, DensifyScatterMoments | 5 | 1 | 0 | 0 | 64 |
 | ResetOpacity | 4 | 0 | 0 | 0 | 64 |
 | Perturb, LossDelta (grad_test only) | 3, 8 (at the limit) | 1 | 0 | 0 | 1, 256 |

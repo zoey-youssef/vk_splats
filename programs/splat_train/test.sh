@@ -44,6 +44,10 @@
 #     densifies once) with --max-splats 600000, more than a 128 MiB binding holds, must write the
 #     same PLY as with 4096; where the device binds no more (lavapipe, WebGPU's defaults), it must
 #     refuse, naming the limit;
+#   - empty: --empty-space with a grid that calls half the scene's box empty, 101 iterations
+#     densifying until 50: it must densify at 25 and prune alone at 50, 75 and 100, and leave under
+#     1 % of the splats in empty cells (they move one step after the last prune), where cut's whole
+#     run, without the grid, leaves over 10 %; a file that isn't a grid must be refused;
 #   - max-entries: a run whose frames need more than --max-entries 1000 must fail, saying so.
 # perturb and sparse train on (1 - 0.2) L1 + 0.2 D-SSIM (--lambda-dssim's default); on L1 alone they scored 35.9
 # and 32.9 dB, the loss falling 16.3 and 8.8 times.
@@ -182,6 +186,48 @@ else
     echo "splat_train: --max-splats 600000 trains the same splats as 4096"
 fi
 log=
+
+# The empty-space prune, with the densification and after it
+dir="$out/empty"
+mkdir -p "$dir"
+grid() {  # grid make <file> | grid share <file> <ply>: the grid, and the share of a PLY's splats in it
+    "$python" -c "
+import sys; sys.path.insert(0, 'tools')
+import numpy as np
+from splatdata import empty_space, splats
+if sys.argv[1] == 'make':
+    start = splats.from_std430(open(sys.argv[3], 'rb').read()).position.astype(float)
+    low, high = start.min(0) - 1, start.max(0) + 1
+    size = float(np.max(high - low) / 16)
+    cells = np.ones(np.ceil((high - low) / size).astype(int)[::-1], bool)
+    cells[:, :, :cells.shape[2] // 2] = False
+    open(sys.argv[2], 'wb').write(empty_space.to_bytes(empty_space.Grid(cells, low, size)))
+else:
+    inside = empty_space.from_bytes(open(sys.argv[2], 'rb').read()).contains(splats.read_ply(sys.argv[3]).position.astype(float))
+    print(int(1000 * inside.mean()))" "$@"
+}
+empty_run() {  # empty_run <name> <grid>
+    # shellcheck disable=SC2046 # the arguments are words without spaces
+    SPLAT_TRAIN_PLY="$dir/$1.ply" program --validation --frames 165 \
+        $("$python" tools/scene_args.py --train "$out/chunks/start") --iterations 101 --initial-entries 20000 \
+        --max-splats 4096 --max-screen-size 20 --densify-from 20 --densify-interval 25 --densify-until 50 \
+        --empty-space "$2" > "$dir/$1.log" 2>&1
+}
+grid make "$dir/empty.bin" "$out/chunks/start/splats.bin" || fail "making the empty-space grid"
+log="$dir/with.log"
+empty_run with "$dir/empty.bin" || fail "the run with --empty-space exited with $?"
+grep -q ', 4 densifications,' "$log" || fail "the run with --empty-space didn't densify once and prune three times"
+grep -q 'densification 4: .* pruned, 0 added' "$log" || fail "a prune after --densify-until added splats"
+with=$(grid share "$dir/empty.bin" "$dir/with.ply")
+without=$(grid share "$dir/empty.bin" "$out/cut/whole.ply")
+if [ "$with" -ge 10 ] || [ "$without" -le 100 ]; then
+    fail "$with per mille of the splats are in empty space with --empty-space, $without without"
+fi
+log="$dir/refused.log"
+if empty_run refused "$out/chunks/start/splats.bin"; then fail "a file that isn't a grid was accepted"; fi
+grep -q "isn't a grid" "$log" || fail "a file that isn't a grid wasn't refused by name"
+log=
+echo "splat_train: --empty-space leaves $with per mille of the splats in empty space ($without without it)"
 
 # A frame needing more than --max-entries fails the run, naming the cap
 dir="$out/max-entries"

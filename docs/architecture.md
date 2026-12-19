@@ -446,6 +446,11 @@ input).
       (`percent_dense` × extent), else **split**; else **keep**. A split's halves are checked
       against `pruneScale` at their own scale (1.6 times smaller) and not by radius (theirs isn't
       known); a pruned splat neither clones nor splits (its clone or halves would be pruned too).
+    - With the `emptySpace` parameter, `DensifyMarkEmpty` (indirect, per splat) then prunes every
+      splat whose centre lies in an empty cell of the grid in `emptyFile` (`emptyCell`;
+      [data-format.md](data-format.md#emptybin)), whatever `DensifyMark` chose. The grid is read
+      back once (`readEmpty`), and the app must check its header and size before the first
+      densification.
     - An in-place `exclusive-scan` of the 2n + 2 flags (`#:count` from `splatCounts`) gives each
       kept splat its new index (`slots[i]`, in order), the kept number K (`slots[n]`), each
       addition its index K + the additions before it (`slots[n + 1 + i]`: after the survivors, in
@@ -870,6 +875,13 @@ Its phases, in one graph:
    so far)`). The last iteration neither densifies nor resets: the reference scores and saves an
    iteration before its densification and reset ([departure 17](paper-conformance.md#departures)).
    A run ending soon after a reset still scores nearly reset opacities, as the reference would.
+   With `--empty-space <file>` (a grid from `tools/empty_space.py`, off by default), each
+   densification also prunes the splats centred in space the cameras saw through, and the same
+   frame runs every `--densify-interval` after `--densify-until` too, as a prune alone (no gradient
+   reaches its threshold; splats under the opacity and size limits go as well), except on the last
+   iteration. Those frames are printed and counted as densifications. It removes what the images
+   can't: a floater in front of a plain wall that only a few views see
+   ([results.md](results.md#a-phone-capture-of-a-room)).
 3. **Evaluating**: each test view renders once with `lossEval` (the MSE of the clamped render, at
    the final SH degree; backward and Adam off) into `history[iterations + k]`.
 4. **Reading**: the history and the trained splats are read back (a readback event sees only the
@@ -928,6 +940,9 @@ splat_train reported, which checks the readback, the PSNR, the count and the exp
   PLY, the same bytes as a run of the iterations it reached.
 - **cap**: cut's whole run with `--max-splats 600000` must write the same PLY as with 4096, or, where
   the device binds only 128 MiB, be refused.
+- **empty**: 101 iterations densifying until 50, with a grid that calls half the scene's box empty:
+  one densification and three prunes, and under 1 % of the splats left in empty cells, against over
+  10 % in cut's whole run, without the grid; a file that isn't a grid is refused.
 - **last**: from perturb's start, 300 iterations densifying from 100 with `--reset-interval 300`:
   iteration 200 densifies, and 300, the last, would densify and reset if it weren't (the reference
   scores and saves an iteration before its densification and reset). It requires exactly one

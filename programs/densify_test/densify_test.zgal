@@ -114,6 +114,8 @@
   (parameter maxScreenSize uint)
   (parameter reset bool)
   (parameter overflow bool)
+  (parameter emptyFile path)
+  (parameter emptySpace bool)
   ;; Exits the program with status 1
   (extern (fail) : void)
   (state
@@ -124,6 +126,7 @@
    (threshold float 0.0)
    (cloneScale float 0.0)
    (pruneScale float 0.0)
+   (empty (data uint) (empty-data uint))  ; the empty-space grid, with --empty-space
    ;; Before the densification, and after
    (splats (data Splat) (empty-data Splat))
    (firstMoments (data Splat) (empty-data Splat))
@@ -137,6 +140,7 @@
    (afterCounts (data uint) (empty-data uint))
    (actions (data uint) (empty-data uint))
    (slots (data uint) (empty-data uint)))
+  (on (read readEmpty d) (with state #:empty d))
   (on (read readTrained d)
     (cond [(not (settled state.phase state.since frameNumber framesInFlight)) state]
           [(= state.phase phaseBefore) (with state #:splats d)]
@@ -186,7 +190,7 @@
       ;; Once the idle state has arrived, the thresholds from it, and the densification's frame
       [(= state.phase phaseBefore)
        (if (and (> (count state.splats) 0) (> (count state.firstMoments) 0) (> (count state.secondMoments) 0)
-                (> (count state.stats) 0) (> (count state.counts) 0))
+                (> (count state.stats) 0) (> (count state.counts) 0) (or (not emptySpace) (> (count state.empty) 0)))
            (let* ([n (at state.counts splatActive)]
                   [visible (fold ([k 0.0]) ([i (range (uint 0) n)])
                              (+ k (if (> (.visible (at state.stats i)) (uint 0)) 1.0 0.0)))]
@@ -221,18 +225,36 @@
               [split (fold ([k (uint 0)]) ([i (range (uint 0) n)]) (+ k (flag (= (at a i) densifySplit))))]
               [opaquePruned (fold ([k (uint 0)]) ([i (range (uint 0) n)])
                               (+ k (flag (and (= (at a i) densifyPrune) (>= (sigmoid (.opacity (at b i))) pruneOpacity)))))]
+              ;; The splats centred in empty space (every one must be pruned), and those of them no
+              ;; other rule prunes
+              [empties (collect ([i (range (uint 0) n)])
+                         (if emptySpace   ; 1 for one
+                             (let* ([e state.empty]
+                                    [cell (emptyCell (.position (at b i)) (uvec3 (at e 1) (at e 2) (at e 3)) (uintBitsToFloat (at e 4))
+                                                     (vec3 (uintBitsToFloat (at e 5)) (uintBitsToFloat (at e 6)) (uintBitsToFloat (at e 7))))])
+                               (flag (and (not= cell (bitnot (uint 0)))
+                                    (not= (bitand (shr (at e (+ emptyHeaderWords (/ cell (uint 32)))) (remainder cell (uint 32))) (uint 1))
+                                          (uint 0)))))
+                             (uint 0)))]
+              [emptyPruned (fold ([k (uint 0)]) ([i (range (uint 0) n)])
+                             (+ k (flag (and (= (at empties i) (uint 1)) (= (at a i) densifyPrune)
+                                             (not= (densifyAction (at b i) (at state.stats i) state.threshold state.cloneScale
+                                                                  state.pruneScale screenPrune maxScreenSize)
+                                                   densifyPrune)))))]
               ;; The prunes by radius alone (none without the screen-space prune)
               [radiusPruned (fold ([k (uint 0)]) ([i (range (uint 0) n)])
-                              (+ k (flag (and (= (at a i) densifyPrune)
+                              (+ k (flag (and (= (at a i) densifyPrune) (not (= (at empties i) (uint 1)))
                                               (not= (densifyAction (at b i) (at state.stats i) state.threshold
                                                                    state.cloneScale state.pruneScale screenPrune (uint 0))
                                                     densifyPrune)))))]
               [actionErrors (fold ([k (uint 0)]) ([i (range (uint 0) n)])
-                              (let* ([cpu (densifyAction (at b i) (at state.stats i) state.threshold state.cloneScale
-                                                         state.pruneScale screenPrune maxScreenSize)])
+                              (let* ([cpu (if (= (at empties i) (uint 1))
+                                              densifyPrune
+                                              (densifyAction (at b i) (at state.stats i) state.threshold state.cloneScale
+                                                             state.pruneScale screenPrune maxScreenSize))])
                                 (+ k (flag (and (not= cpu (at a i))
-                                                (not (onBoundary (at b i) (at state.stats i) state.threshold
-                                                                 state.cloneScale state.pruneScale)))))))]
+                                                (or (= (at empties i) (uint 1)) (not (onBoundary (at b i) (at state.stats i) state.threshold
+                                                                 state.cloneScale state.pruneScale))))))))]
               [onBoundaries (fold ([k (uint 0)]) ([i (range (uint 0) n)])
                               (+ k (flag (onBoundary (at b i) (at state.stats i) state.threshold state.cloneScale
                                                      state.pruneScale))))]
@@ -293,9 +315,10 @@
               [missing (+ (flag (= pruned (uint 0))) (flag (= kept (uint 0))) (flag (= cloned (uint 0)))
                           (flag (= split (uint 0))) (flag (and screenPrune (<= opaquePruned radiusPruned)))
                           (flag (and screenPrune (> maxScreenSize (uint 0)) (= radiusPruned (uint 0))))
+                          (flag (not= emptySpace (> emptyPruned (uint 0))))
                           (flag (not= overflow (> dropped (uint 0))))
                           (flag (and overflow (= splitsDropped (uint 0)))))])
-         (print! "densify_test: actions: " pruned " pruned (" opaquePruned " opaque, " radiusPruned " by radius), " kept
+         (print! "densify_test: actions: " pruned " pruned (" opaquePruned " opaque, " radiusPruned " by radius, " emptyPruned " by empty space), " kept
                  " kept, " cloned " cloned, " split " split (" onBoundaries " on a boundary); " k0 " kept places, "
                  total " in all, " inUse " in use, " dropped " dropped (" splitsDropped " splits not done)")
          (print! "densify_test: counts after: " (at c splatActive) " active, " (at c splatOverflow) " overflowed, "
@@ -310,7 +333,7 @@
              (begin
                (when (> missing (uint 0))
                  (print! "densify_test: FAILED, an action didn't occur (each must; with --screen-prune more opaque "
-                         "prunes than by radius alone, and with --max-screen-size a prune by radius), or the overflow "
+                         "prunes than by radius alone, with --max-screen-size a prune by radius, and with --empty-space one by it alone), or the overflow "
                          "isn't what --overflow says (with it, a split not done)")
                  (fail))
                (print! "densify_test: FAILED")
@@ -333,6 +356,7 @@
        (rotationLr 0.001)
        (densifyThreshold state.threshold) (cloneScale state.cloneScale) (pruneScale state.pruneScale)
        (screenPrune (if screenPrune (uint 1) (uint 0))) (maxScreenSize maxScreenSize) (densifySeed seed)
+       (emptySpace emptySpace) (emptyFile emptyFile)
        #:enabled ((findLasts (= state.phase phaseTraining))
                   (planChunks (= state.phase phaseTraining))
                   (backwardRasterize (= state.phase phaseTraining))
@@ -344,6 +368,7 @@
                   (record #f)
                   (densifyPrepare (= state.phase phaseDensifying))
                   (densifyMark (= state.phase phaseDensifying))
+                  (densifyMarkEmpty (= state.phase phaseDensifying))
                   (densifyScan (= state.phase phaseDensifying))
                   (densifyCopySplats (= state.phase phaseDensifying))
                   (densifyScatter (= state.phase phaseDensifying))
@@ -382,5 +407,7 @@
   (flag screenPrune "--screen-prune" "prune by size too (the world-space prune, and the screen-space one with --max-screen-size)")
   (option maxScreenSize "--max-screen-size" "with --screen-prune, the largest radius in pixels a splat keeps (0: no screen-space prune)"
           #:default 0 #:range (0 65535))
+  (option emptyFile "--empty-space" "an empty-space grid (tools/empty_space.py's): prune the splats centred in it"
+          #:default "" #:given emptySpace)
   (flag reset "--reset" "reset the opacity in the densification's frame")
   (flag overflow "--overflow" "require a dropped addition (past --max-splats); without, require none"))

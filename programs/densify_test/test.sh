@@ -9,8 +9,11 @@
 #   - screen: the size prunes (--screen-prune, with the screen-space one at --max-screen-size 5:
 #     the 64x64 render's radii stay at or under 8 px, past the reference's 20 never, and it must
 #     prune a splat by its radius alone) and the opacity reset (--reset).
+#   - empty: the empty-space prune (--empty-space), on a grid (scattered empty cells, over part of
+#     the splats, so some are outside it) whose every empty cell's splats, and no others, it must
+#     prune besides the rules' own.
 # A <binary> ending in .js is the web build (test-web.sh), run under $NODE (node by default).
-# $PYTHON (python3 by default) needs numpy, for make_synthetic.py and scenes.py.
+# $PYTHON (python3 by default) needs numpy and scipy, for make_synthetic.py, scenes.py and the grid.
 set -eu
 binary=$1
 out=$2
@@ -25,6 +28,18 @@ import numpy as np, sys
 s = np.fromfile(sys.argv[1], dtype='<f4').reshape(-1, 60)
 s[::16, 3] = -7.0
 s.tofile(sys.argv[1])" "$out/s3/splats.bin"
+
+"$python" -c "
+import sys; sys.path.insert(0, 'tools')
+import numpy as np
+from splatdata import empty_space
+p = np.fromfile(sys.argv[1], dtype='<f4').reshape(-1, 60)[:, :3].astype(float)
+low, high = np.percentile(p, [10, 90], axis=0)
+shape = (7, 9, 11)  # z, y, x: unlike, so a swapped axis reads other cells
+size = float(np.max((high - low) / shape[::-1]))
+empty = np.random.default_rng(0).random(shape) < 0.3
+open(sys.argv[2], 'wb').write(empty_space.to_bytes(empty_space.Grid(empty, low, size)))" \
+    "$out/s3/splats.bin" "$out/empty.bin"
 
 program() {  # the native binary, or the web build under Node
     case $binary in
@@ -53,4 +68,5 @@ run() {  # run <log name> [extra arguments]
 run ample --max-splats 8192
 run tight --max-splats 2000 --overflow
 run screen --max-splats 8192 --screen-prune --max-screen-size 5 --reset
+run empty --max-splats 8192 --empty-space "$out/empty.bin"
 exit $status

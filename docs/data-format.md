@@ -140,6 +140,42 @@ values, used as stored (the reference code trains on them without linearizing).
 - `version` changes with any change to the files' layout. Version 2 added the Camera's `heldOut`
   (the split, for the trainer, which can't read the manifest), in what was padding.
 
+### empty.bin
+
+Optional: the space the training cameras saw through, written by `tools/empty_space.py` and pruned
+from by splat_train's `--empty-space`. It is a grid of cubic cells over the scene, as `uint`s:
+
+| Word | Content |
+|---|---|
+| 0 | the version, 1 |
+| 1, 2, 3 | the cells along x, y and z (nx, ny, nz) |
+| 4 | the cells' size (a float's bits) |
+| 5, 6, 7 | the low corner of cell (0, 0, 0) (floats' bits) |
+| 8 on | a bit a cell, 1 for empty: cell (x, y, z) is bit x + nx·(y + ny·z), the lowest bits of each word first |
+
+```
+tools/empty_space.py <model dir> <scene dir> [--depths <dir>]
+```
+
+`<scene dir>` is the converter's output for the same COLMAP model; only its training images count
+as evidence, never the held-out ones. A cell is empty when its centre is nearer than `--margin`
+(0.85) times the depth of at least `--min-views` (2) images, and of at least `--min-share` (0.5) of
+those with a depth there, and no model point lies in it or the 26 cells around it. The grid covers
+the box of the points' 1st to 99th percentiles, grown by a fifth of its diagonal on each side, in
+cells of a 150th of that diagonal (`--cells`); outside it nothing is known, so nothing is pruned.
+The depth of an image's pixel comes from:
+
+- by default, the image's own model points, triangulated: the nearest corner of the triangle
+  holding the pixel. A plain wall has no points, so the space before it is mostly unknown, and an
+  object without points is taken for the surface behind it;
+- with `--depths`, a relative inverse depth map of each image (`<image name without
+  extension>.npy`, larger is nearer, any size), as a monocular depth network predicts. Each is
+  fitted to its image's model points (1/z = a·d + b, robustly), and dropped when half of them, left
+  out of the fit, are off by more than 8 % in the median, or when the map hardly orders the points
+  by depth (a rank correlation below 0.3): where most points lie on one wall facing the camera, any
+  map fits them as one constant depth. The network isn't part of this repository;
+  [results.md](results.md) says which one was used.
+
 ## INRIA PLY
 
 This is the reference code's format, read and written by `splatdata.splats`: `read_ply` calls the

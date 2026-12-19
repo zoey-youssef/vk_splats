@@ -222,6 +222,10 @@ Training, from the reference repository's `arguments/__init__.py`, `train.py` an
     0.3-0.95), clipping Rasterize to the square changes no pixel. On the real scene
     ([below](#the-viewer-on-a-real-scene)) departures 18 and 19 together change a pixel by at most
     3–4/255, within the bounds above; the larger differences there came from departure 1's old key.
+20. **The empty-space prune, an option** (splat_train's `--empty-space`, off by default): each
+    densification, and the same interval after they end, prunes the splats centred in space the
+    training cameras saw through. The reference has nothing like it: it leaves a splat that no
+    view contradicts wherever the optimizer put it.
 
 ## The viewer on a real scene
 
