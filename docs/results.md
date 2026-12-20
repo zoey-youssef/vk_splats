@@ -125,6 +125,92 @@ The trained PLY is in the INRIA 3DGS format ([data-format.md](data-format.md)), 
 viewers that read that format show it. Examples are SuperSplat (in the browser) and the
 reference's SIBR viewer.
 
+## A phone capture of a room
+
+A room filmed on a phone, as 464 video frames COLMAP registered (137,595 points): 406 to train on
+and 58 held out (test). Its walls are plain, it was filmed from a path along them, and its exposure
+changes as it goes. The held-out views are near the path, so they hardly show what fills the middle
+of the room. These runs are judged by three numbers:
+
+- **Corrected PSNR**: the held-out PSNR after the gain and offset a channel that fit each render
+  to its photo best. A model has one exposure and a photo its own, so the raw PSNR compares the
+  exposures too. The fit uses the photo, so this number only compares runs.
+- **Raw PSNR**: as the runs above.
+- **Haze**: of what blends into 12 fixed views from the middle of the room, the share that comes from
+  splats in space the held-out photos saw past. It uses `tools/splatdata/empty_space.py`'s grid from
+  those photos' monocular depths (one view enough), which neither trained nor pruned the model. But
+  the pruning grid comes from the same depth network and fit, so a mistake it repeats across photos
+  escapes the measure, which favours the rows pruned by monocular depths over the points'.
+
+### What each option does
+
+7,000 iterations at 540×960, `--max-splats 559240 --max-screen-size 0 --densify-until 5000`, 350 views
+to train on and 56 validation views, apart from the test views. Each row adds to the one it names.
+
+| Run | Splats | Raw PSNR | Corrected PSNR | Haze |
+|---|---|---|---|---|
+| A: base, `--densify-threshold 0.0005` | 559,240 | 24.23 dB | 25.17 dB | 26.4 % |
+| A + `--empty-space`, the points' depths | 555,112 | 23.54 dB | 24.94 dB | 12.3 % |
+| B: A + `--empty-space`, monocular depths | 554,787 | 23.62 dB | 25.12 dB | 2.7 % |
+| A + `--exposure-lr 0.01` | 559,240 | 22.89 dB | 26.25 dB | 20.3 % |
+| C: B + `--exposure-lr 0.01` | 554,996 | 22.51 dB | 26.07 dB | 2.5 % |
+| C, `--max-splats 1000000` | 992,665 | 22.72 dB | 26.46 dB | 2.9 % |
+| D: C, threshold 0.001 | 479,945 | 22.49 dB | 26.15 dB | 3.8 % |
+| E: D without opacity resets (`--reset-interval 100000`) | 514,207 | 22.96 dB | 26.67 dB | 1.2 % |
+| E without `--empty-space` | 516,215 | 22.89 dB | 26.50 dB | 16.3 % |
+| E + `--opacity-reg 0.01` | 413,853 | 22.94 dB | 26.47 dB | 0.9 % |
+| F: E, threshold 0.0007 | 558,561 | 23.13 dB | 26.77 dB | 5.7 % |
+| **G: F + `--opacity-reg 0.01`** | 551,278 | 22.99 dB | **26.79 dB** | **0.6 %** |
+| G, `--max-splats 1000000` | 605,908 | 22.94 dB | 26.72 dB | - |
+| C + `--opacity-reg 0.01`, with the resets (now refused) | 374,522 | 17.47 dB | 21.22 dB | 1.7 % |
+
+- Each row is one run, so differences of 0.1 dB or so may be chance.
+- **The cap**: with A's threshold it cost 0.4 dB (C against C at 1,000,000). A run at the cap drops
+  additions by their place in the buffer, not their gradient, so a higher threshold, which reaches the
+  cap late or never, does better. With G's settings the cap costs nothing at this size: given room for
+  1,000,000, the run used 605,908 and scored no more.
+- **A limit on the splats' scale** was tried and dropped: pruning past 0.1, 0.25 and 0.5 × the extent
+  scored 25.49, 26.29 and 26.55 dB against G's 26.79, and left holes in the plain walls, which large
+  splats make.
+
+### The full run
+
+G's settings at 720×1280 for 30,000 iterations, densifying until 12,000 with threshold 0.0008, on all 406
+views (2,091 s on an M4, 9.1 GB peak footprint, with `--validation` and no message). Then the 52 splats
+longer than the scene's extent (6.56) were removed from the PLY by hand, since a few of them, opaque,
+veiled one of the 12 views; it cost 0.09 dB. Runs 1 and 2 are earlier ones without these options: run 1
+from 221 other frames, run 2 from these, pruned once along the points' sight lines and refined.
+Scores are over the 53 test views that all three held out.
+
+| Run | Splats | Raw PSNR | Corrected PSNR | Worst tenth | Corrected SSIM | Haze |
+|---|---|---|---|---|---|---|
+| Run 1 | 559,240 | 26.02 dB | 27.23 dB | 20.22 dB | 0.9125 | 26.8 % |
+| Run 2 | 507,611 | 26.01 dB | 27.51 dB | 20.08 dB | 0.9184 | 20.1 % |
+| This run, as trained | 532,637 | 22.83 dB | 28.68 dB | 22.88 dB | 0.9212 | 4.4 % |
+| This run, 52 splats removed | 532,585 | 22.67 dB | 28.59 dB | 22.72 dB | 0.9211 | 5.4 % |
+
+- **The raw PSNR falls by 3 dB**: the model has one exposure, between the photos', so a photo taken
+  darker is rendered brighter, and what was just below white in it (a sunlit door) clips.
+- The run reached the cap (764,071 additions dropped), so at this size the cap may still cost something;
+  no larger run was made.
+- What few frames saw is still blurred: the curtain by the window, and the top of the monitor.
+
+- These runs' grids were made before `tools/empty_space.py` dropped the depth maps that hardly order
+  their points by depth. It now drops 3 more of the 406, and about 1 % of the empty cells differ; the
+  runs weren't repeated.
+
+The capture isn't published. The commands, with `<depths>` any monocular network's relative inverse
+depths (here Depth Anything V2 Small; [data-format.md](data-format.md#emptybin)):
+
+```
+.venv/bin/python tools/empty_space.py <model> <scene> --depths <depths>
+SPLAT_TRAIN_PLY=<out>.ply build/splat_train/splat_train \
+    $(.venv/bin/python tools/scene_args.py --train <scene>) --empty-space <scene>/empty.bin \
+    --max-splats 559240 --max-screen-size 0 --initial-entries 8388608 --iterations 30000 --frames 30200 \
+    --densify-until 12000 --densify-threshold 0.0008 --exposure-lr 0.01 --opacity-reg 0.01 \
+    --reset-interval 100000
+```
+
 ## The published scene
 
 The web viewer's scene is the cs5330 7k run with `--max-screen-size 20` above (327,505 splats,
