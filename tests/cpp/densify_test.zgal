@@ -17,4 +17,7 @@
        (let* ([s (at splats i)])
          (write! (at actions i) (densifyAction s (at stats i) 0.0002 0.01 0.1 #t (uint 20)))
          (write! (at positions i) (vec4 (splitPosition s (splitKey (uint 7) i (uint 1)))
-                                        (.x (splitLogScale s.logScale)))))))))
+                                        (.x (splitLogScale s.logScale))))
+         ;; Adam's regularisation term, which has no other C++ test
+         (write! (at positions (+ count i)) (vec4 0.0 0.0 0.0
+                                                  (opacityRegGradient s.opacity 0.01 count))))))))

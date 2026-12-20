@@ -53,6 +53,11 @@
 #     --exposure-lr 0.1: the gains it reports must spread past 0.9 and 1.1, with each channel's mean
 #     within 0.04 of the true one's, and it must score at least 2 dB more on the held-out views
 #     (45.07 against 40.45 on MoltenVK);
+#   - opacity-reg: chunks' start with 500 faint splats added so far away that hardly a view has
+#     one, trained for 80 iterations (pruning but adding none: --densify-threshold 1):
+#     --opacity-reg 0.01 must leave at most 25 of them (3 on MoltenVK), where without it at least
+#     450 stay, within 1 dB of its held-out PSNR; with an opacity reset before --densify-until, by
+#     the interval or a white background's, it must be refused;
 #   - max-entries: a run whose frames need more than --max-entries 1000 must fail, saying so.
 # perturb and sparse train on (1 - 0.2) L1 + 0.2 D-SSIM (--lambda-dssim's default); on L1 alone they scored 35.9
 # and 32.9 dB, the loss falling 16.3 and 8.8 times.
@@ -271,6 +276,57 @@ LC_ALL=C awk -v with="$(psnr 0.1)" -v without="$(psnr 0)" 'BEGIN { exit !(with >
     fail "the held-out PSNR is $(psnr 0.1) dB with --exposure-lr, $(psnr 0) without"
 log=
 echo "splat_train: images of different exposures score $(psnr 0.1) dB held out with --exposure-lr, $(psnr 0) without"
+
+# The opacity regularisation: splats the images don't need fade and are pruned
+dir="$out/opacity-reg"
+mkdir -p "$dir"
+cp -R "$out/chunks/start" "$dir/start"
+"$python" -c "
+import json, sys
+import numpy as np
+scene = sys.argv[1]
+manifest = json.load(open(scene + '/manifest.json'))
+splats = np.fromfile(scene + '/splats.bin', '<f4').reshape(manifest['splatCount'], -1)
+unneeded = splats[:500].copy()
+unneeded[:, 0] += 1000  # the position's x: far away, hardly in a view
+unneeded[:, 3] = np.log(0.01 / 0.99)  # the opacity's logit: 0.01, twice what is pruned
+np.concatenate([splats, unneeded]).tofile(scene + '/splats.bin')
+manifest['splatCount'] += 500
+json.dump(manifest, open(scene + '/manifest.json', 'w'))" "$dir/start" || fail "adding unneeded splats"
+regularised() {  # regularised <weight> <reset interval> <more arguments, or an empty word>
+    # shellcheck disable=SC2046,SC2086 # the arguments are words without spaces
+    SPLAT_TRAIN_PLY="$dir/$1.ply" program --validation --frames 144 $("$python" tools/scene_args.py --train "$dir/start") \
+        --iterations 80 --initial-entries 20000 --max-splats 4096 --max-screen-size 20 --sh-degree 0 \
+        --densify-from 10 --densify-interval 25 --densify-until 80 --densify-threshold 1 \
+        --reset-interval "$2" --opacity-reg "$1" $3 > "$dir/$1.log" 2>&1
+}
+for weight in 0 0.01; do
+    log="$dir/$weight.log"
+    regularised "$weight" 80 "" || fail "the run with --opacity-reg $weight exited with $?"
+done
+unneeded() {  # unneeded <weight>: how many of the 500 the PLY still has
+    "$python" -c "
+import sys
+sys.path.insert(0, 'tools')
+from splatdata import splats
+print(int((splats.read_ply(sys.argv[1]).position[:, 0] > 500).sum()))" "$dir/$1.ply"
+}
+with="$(unneeded 0.01)" without="$(unneeded 0)"
+if [ "$with" -gt 25 ] || [ "$without" -lt 450 ]; then
+    fail "--opacity-reg leaves $with of 500 unneeded splats, and $without without it"
+fi
+LC_ALL=C awk -v p="$(psnr 0.01)" -v p0="$(psnr 0)" 'BEGIN { exit !(p > p0 - 1) }' ||
+    fail "the held-out PSNR is $(psnr 0.01) dB with --opacity-reg, $(psnr 0) without"
+echo "splat_train: --opacity-reg leaves $with of 500 unneeded splats, against $without without it ($(psnr 0.01) dB held out, $(psnr 0) without it)"
+log="$dir/0.02.log"
+for resets in "79" "80 --background 1"; do  # by the interval, and a white background's at --densify-from
+    # shellcheck disable=SC2086 # the interval and the other arguments are words
+    set -- $resets
+    if regularised 0.02 "$1" "${2:-} ${3:-}" || ! grep -q "FAILED, --opacity-reg with an opacity reset" "$log"; then
+        fail "--opacity-reg with an opacity reset (--reset-interval $resets) wasn't refused"
+    fi
+done
+log=
 
 # A frame needing more than --max-entries fails the run, naming the cap
 dir="$out/max-entries"

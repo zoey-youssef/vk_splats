@@ -581,6 +581,14 @@
 ;; higher SH coefficients' (feature lr / 20), the opacity logit's, the log-scale's and the
 ;; quaternion's. A frame whose entries didn't fit (counts' total past its capacity) has lost some
 ;; entries' gradients, so it doesn't step at all (the app counts such frames: Record marks them).
+;; Regularisation (3DGS-MCMC, Kheradmand et al. 2024, Eq. 9), an option: the loss also has
+;; opacityReg x the splats' mean opacity, so a splat the images don't need fades until a
+;; densification prunes it, and frees its place under the cap. This is the term's gradient by the
+;; opacity logit, for n splats; Adam adds it to the render's, so the reported loss leaves it out
+(define (opacityRegGradient [logit : float] [reg : float] [n : uint]) : float
+  (let* ([o (sigmoid logit)])
+    (/ (* reg o (- 1.0 o)) (float (max n (uint 1))))))
+
 (compute-material Adam
   (workgroup 64)
   (bindings
@@ -591,7 +599,7 @@
    (counts (buffer-array uint read))
    (splatCounts (buffer-array uint read)))
   (push (bias1 float) (bias2 float) (positionLr float) (dcLr float) (restLr float)
-        (opacityLr float) (scalingLr float) (rotationLr float))
+        (opacityLr float) (scalingLr float) (rotationLr float) (opacityReg float))
   (compute
    (when (<= (at counts countTotal) (at counts countCapacity))
      (for ([i (range globalInvocationId.x (at splatCounts splatActive) (* splatGroupSize workgroupCount.x))])
@@ -599,9 +607,11 @@
               [g (at parameterGradients i)]
               [m (at adamM i)]
               [v (at adamV i)]
+              [n (at splatCounts splatActive)]
+              [opacityG (+ g.opacity (opacityRegGradient s.opacity opacityReg n))]
               ;; The position and the opacity logit together, the log-scale with its padding
               ;; (whose gradient is 0) not written back, and the quaternion
-              [a (adamStep (vec4 s.position s.opacity) (vec4 g.position g.opacity) (vec4 m.position m.opacity)
+              [a (adamStep (vec4 s.position s.opacity) (vec4 g.position opacityG) (vec4 m.position m.opacity)
                            (vec4 v.position v.opacity) (vec4 positionLr positionLr positionLr opacityLr) bias1 bias2)]
               [b (adamStep (vec4 s.logScale 0.0) (vec4 g.logScale 0.0) (vec4 m.logScale 0.0) (vec4 v.logScale 0.0)
                            (vec4 scalingLr scalingLr scalingLr 0.0) bias1 bias2)]
@@ -1009,6 +1019,8 @@
   (input opacityLr (per-frame float))
   (input scalingLr (per-frame float))
   (input rotationLr (per-frame float))
+  ;; The opacity regularisation's weight (opacityRegGradient; 0 for none)
+  (input opacityReg (per-frame float))
   ;; The densification's (with train; the app enables its nodes, densify*, in a densification's
   ;; frame, and resetOpacity in a reset's): densifyAction's gradient threshold, the largest scale
   ;; a clone has and the largest a splat keeps, whether the size prunes apply (0 or 1), the
@@ -1182,7 +1194,8 @@
             #:push ((cameraIndex cameraIndex) (shDegree shDegree)))
   (material stepping Adam splats parameterGradients adamM adamV counts splatCounts
             #:push ((bias1 bias1) (bias2 bias2) (positionLr positionLr) (dcLr dcLr)
-                    (restLr restLr) (opacityLr opacityLr) (scalingLr scalingLr) (rotationLr rotationLr))
+                    (restLr restLr) (opacityLr opacityLr) (scalingLr scalingLr) (rotationLr rotationLr)
+                    (opacityReg opacityReg))
             #:when train)
   (material applyingExposure ApplyExposure exposures colours
             #:push ((camera cameraIndex) (pixels (* width height)))

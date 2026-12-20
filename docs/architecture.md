@@ -895,6 +895,12 @@ Its phases, in one graph:
    with that first rate, which falls to a tenth of it over the run; the program prints the gains'
    range and mean at the end. They aren't written: the PLY's colours are the splats' own, and the
    held-out views are scored without one, as they have none to learn.
+   With `--opacity-reg <weight>` (0, off, by default) the loss also has that weight times the
+   splats' mean opacity until `--densify-until`: Adam adds its gradient (`opacityRegGradient`) to
+   the opacity logit's, so a splat the images don't need fades and is pruned, which frees its
+   place under the cap. It takes the opacity resets' place, and the two together empty the scene,
+   so the program refuses it with a `--reset-interval` below `--densify-until`, or with a white
+   `--background`, which resets at `--densify-from`.
    With `--empty-space <file>` (a grid from `tools/empty_space.py`, off by default), each
    densification also prunes the splats centred in space the cameras saw through, and the same
    frame runs every `--densify-interval` after `--densify-until` too, as a prune alone (no gradient
@@ -967,6 +973,10 @@ splat_train reported, which checks the readback, the PSNR, the count and the exp
   held-out ones not: 100 iterations with `--exposure-lr 0.1` must learn gains past 0.9 and 1.1, with
   means within 0.04 of the true ones, and score at least 2 dB more held out than without (45.07
   against 40.45 dB on MoltenVK).
+- **opacity-reg**: from a start with 500 splats far outside the scene, 80 iterations with
+  `--opacity-reg 0.01` must leave at most 25 of them (3 on MoltenVK; without it at least 450 stay),
+  within 1 dB of the held-out PSNR without it; with an opacity reset, by the interval or a white
+  background's, it must be refused.
 - **last**: from perturb's start, 300 iterations densifying from 100 with `--reset-interval 300`:
   iteration 200 densifies, and 300, the last, would densify and reset if it weren't (the reference
   scores and saves an iteration before its densification and reset). It requires exactly one

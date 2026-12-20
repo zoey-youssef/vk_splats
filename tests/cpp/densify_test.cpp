@@ -172,3 +172,17 @@ TEST_CASE("emptyCell: the bit of the cell holding a position, x fastest, and non
     CHECK(dt::emptyWords(glm::uvec3(4, 4, 2)) == 9);
     CHECK(dt::emptyWords(glm::uvec3(11, 3, 1)) == 10);
 }
+
+TEST_CASE("opacityRegGradient: the derivative of the mean opacity's term") {
+    // Against central differences, in double, of reg x mean(sigmoid(logit))
+    const double reg = 0.5, h = 1e-5;
+    const uint32_t n = 7;
+    const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    for (const float x : {-6.0f, -1.5f, 0.0f, 0.7f, 5.0f}) {
+        const double opacity = reg / n * (sigmoid(x + h) - sigmoid(x - h)) / (2 * h);
+        CHECK(dt::opacityRegGradient(x, float(reg), n) == doctest::Approx(opacity).epsilon(1e-4));
+    }
+    // No weight, no gradient; no splats, nothing infinite
+    CHECK(dt::opacityRegGradient(0.7f, 0.0f, n) == 0.0f);
+    CHECK(std::isfinite(dt::opacityRegGradient(0.7f, 1.0f, 0)));
+}

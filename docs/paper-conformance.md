@@ -231,6 +231,10 @@ Training, from the reference repository's `arguments/__init__.py`, `train.py` an
     optional one, a 3×4 colour matrix, of which this is the diagonal and the offset. Each view's
     Adam moments advance only in its own frames, where the reference steps every view's on every
     iteration.
+22. **Opacity regularisation, an option** (splat_train's `--opacity-reg`, off by default): 3DGS as
+    Markov Chain Monte Carlo (Kheradmand et al. 2024) adds λ times the mean opacity to the loss in
+    place of the opacity resets, and so does this, until the densifications end. Its scale term,
+    noise and relocation aren't here.
 
 ## The viewer on a real scene
 

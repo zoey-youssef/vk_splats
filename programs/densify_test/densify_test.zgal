@@ -354,7 +354,7 @@
        (bias2 (- 1.0 (pow 0.999 (float (max state.iteration (uint 1))))))
        ;; The reference's learning rates (an extent of 1)
        (positionLr 0.00016) (dcLr 0.0025) (restLr 0.000125) (opacityLr 0.025) (scalingLr 0.005)
-       (rotationLr 0.001)
+       (rotationLr 0.001) (opacityReg 0.0)
        (densifyThreshold state.threshold) (cloneScale state.cloneScale) (pruneScale state.pruneScale)
        (screenPrune (if screenPrune (uint 1) (uint 0))) (maxScreenSize maxScreenSize) (densifySeed seed)
        (emptySpace emptySpace) (emptyFile emptyFile)
